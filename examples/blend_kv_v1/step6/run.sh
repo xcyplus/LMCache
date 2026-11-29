@@ -4,7 +4,14 @@ set -eu
 
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 export STEP6_REPO=${STEP6_REPO:-$(cd "$script_dir/../../.." && pwd)}
-export STEP6_COMMIT=${STEP6_COMMIT:-$(git -C "$STEP6_REPO" rev-parse HEAD)}
+if [ -z "${STEP6_COMMIT:-}" ]; then
+    if [ -f "$STEP6_REPO/SOURCE_COMMIT" ]; then
+        STEP6_COMMIT=$(cat "$STEP6_REPO/SOURCE_COMMIT")
+    else
+        STEP6_COMMIT=$(git -C "$STEP6_REPO" rev-parse HEAD)
+    fi
+fi
+export STEP6_COMMIT
 export PYTHONPATH="$STEP6_REPO${PYTHONPATH:+:$PYTHONPATH}"
 export LMCACHE_DOCUMENT_KV_FLEX_ATTENTION=1 LMCACHE_DOCUMENT_KV_SKIP_CHECKSUM=1
 
