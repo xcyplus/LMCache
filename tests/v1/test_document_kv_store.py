@@ -93,6 +93,27 @@ def test_parallel_checksum_validates_every_layer(store, layers, tmp_path):
         store.load(key, 2)
 
 
+def test_skip_checksum(store, layers, tmp_path, monkeypatch):
+    key = store.key("A", [10, 11])
+    store.save(key, 2, layers)
+    monkeypatch.setenv("LMCACHE_DOCUMENT_KV_SKIP_CHECKSUM", "1")
+    reader = DocumentKVStore(str(tmp_path), "model@v1", 2, 2, 3, torch.bfloat16)
+
+    def unexpected_checksum(*args, **kwargs):
+        pytest.fail("Reader hashed the tensor payload")
+
+    monkeypatch.setattr(reader, "_checksum", unexpected_checksum)
+    for actual, expected in zip(reader.load(key, 2), layers, strict=True):
+        torch.testing.assert_close(actual, expected)
+
+    path = tmp_path / f"{key}.pt"
+    payload = torch.load(path, weights_only=True)
+    payload["layers"][0] = payload["layers"][0][:, :, :3].contiguous()
+    monkeypatch.setattr(torch, "load", lambda *args, **kwargs: payload)
+    with pytest.raises(ValueError, match="tensor layout"):
+        reader.load(key, 2)
+
+
 def test_parallel_document_reads_overlap_and_propagate_errors(store, monkeypatch):
     store.load_workers = 2
     barrier = Barrier(2, timeout=5)

@@ -22,6 +22,7 @@ DOCUMENTS_KV_PARAMS = "lmcache_documents"
 DOCUMENT_KV_HASH_WORKERS_ENV = "LMCACHE_DOCUMENT_KV_HASH_WORKERS"
 DOCUMENT_KV_LOAD_WORKERS_ENV = "LMCACHE_DOCUMENT_KV_LOAD_WORKERS"
 DOCUMENT_KV_OVERLAP_PREFILL_ENV = "LMCACHE_DOCUMENT_KV_OVERLAP_PREFILL"
+DOCUMENT_KV_SKIP_CHECKSUM_ENV = "LMCACHE_DOCUMENT_KV_SKIP_CHECKSUM"
 TimedDocumentLoad = tuple[list[torch.Tensor] | None, float]
 
 
@@ -100,6 +101,7 @@ class DocumentKVStore:
         if not 1 <= self.load_workers <= 4:
             raise ValueError(f"{DOCUMENT_KV_LOAD_WORKERS_ENV} must be in [1, 4]")
         self.overlap_prefill = os.environ.get(DOCUMENT_KV_OVERLAP_PREFILL_ENV) == "1"
+        self.verify_checksum = os.environ.get(DOCUMENT_KV_SKIP_CHECKSUM_ENV) != "1"
 
     def has_file(self, key: str) -> bool:
         try:
@@ -121,13 +123,10 @@ class DocumentKVStore:
         )
         return sha256(json.dumps(identity, separators=(",", ":")).encode()).hexdigest()
 
-    def _checksum(
-        self, layers: object, num_tokens: int, *, per_layer: bool = False
-    ) -> str | list[str]:
+    def _validate_layers(self, layers: object, num_tokens: int) -> None:
         shape = (2, num_tokens, self.kv_heads * self.head_size)
         if not isinstance(layers, list) or len(layers) != self.num_layers:
             raise ValueError("Invalid document KV layer count")
-        buffers = []
         for tensor in layers:
             if (
                 not isinstance(tensor, torch.Tensor)
@@ -137,6 +136,13 @@ class DocumentKVStore:
                 or not tensor.is_contiguous()
             ):
                 raise ValueError("Invalid document KV tensor layout")
+
+    def _checksum(
+        self, layers: object, num_tokens: int, *, per_layer: bool = False
+    ) -> str | list[str]:
+        self._validate_layers(layers, num_tokens)
+        buffers = []
+        for tensor in layers:
             raw_bytes = tensor.detach().view(torch.uint8).numpy()
             buffers.append(memoryview(raw_bytes).cast("B"))
         if per_layer:
@@ -162,6 +168,9 @@ class DocumentKVStore:
         ):
             raise ValueError(f"Invalid document KV metadata in {path}")
         layers = payload.get("layers")
+        if not self.verify_checksum:
+            self._validate_layers(layers, num_tokens)
+            return layers
         checksum = payload.get("checksum")
         actual = self._checksum(layers, num_tokens, per_layer=isinstance(checksum, list))
         if actual != checksum:

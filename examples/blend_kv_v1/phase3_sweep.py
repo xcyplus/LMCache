@@ -193,6 +193,7 @@ def run(args):
     import vllm
     from vllm import LLM, SamplingParams
     from vllm.config import KVTransferConfig
+    from vllm.distributed.kv_transfer import get_kv_transfer_group
 
     from lmcache.integration.vllm.utils import ENGINE_NAME
     from lmcache.v1.cache_engine import LMCacheEngineBuilder
@@ -226,6 +227,15 @@ def run(args):
             workloads = [case for case in workloads if case["id"] == args.only_case]
             if not workloads:
                 raise ValueError(f"Unknown workload {args.only_case}")
+        checksum_cases = getattr(args, "checksum_cases", None)
+        if checksum_cases:
+            workloads = [case for case in workloads if case["id"] in checksum_cases]
+            if len(workloads) != len(set(checksum_cases)):
+                raise ValueError("Unknown checksum workload")
+        store = (
+            get_kv_transfer_group()._lmcache_engine.document_kv_store
+            if checksum_cases else None
+        )
         (args.output / "workloads.json").write_text(json.dumps(workloads), encoding="utf8")
         (args.output / "run.json").write_text(
             json.dumps({
@@ -239,6 +249,7 @@ def run(args):
                 "temperature": 0,
                 "max_new_tokens": args.max_new_tokens,
                 "logprobs": args.logprobs,
+                "checksum_cases": checksum_cases,
                 "seed": args.seed,
                 "repeats": args.repeats,
             }, indent=2),
@@ -327,6 +338,8 @@ def run(args):
             if args.logprobs:
                 params["logprobs"] = args.logprobs
             if strategy != "full":
+                if store is not None:
+                    store.verify_checksum = strategy != "blend_no_checksum"
                 blender.common_metadata.check_layers[:] = [0 if strategy == "direct" else 1]
                 blender.common_metadata.recomp_ratios[:] = [ratio / 100]
                 params["extra_args"] = {
@@ -413,7 +426,13 @@ def run(args):
                 print(f"CASE {case['id']}: {len(case['prompt'])} tokens", flush=True)
                 for repeat in range(args.repeats):
                     baseline = request(case, "full", None, args.max_new_tokens)
-                    strategies = [("direct", 0), *[("blend", ratio) for ratio in args.ratios]]
+                    if checksum_cases:
+                        strategies = [
+                            (mode, ratio) for ratio in args.ratios
+                            for mode in ("blend", "blend_no_checksum")
+                        ]
+                    else:
+                        strategies = [("direct", 0), *[("blend", ratio) for ratio in args.ratios]]
                     rng.shuffle(strategies)
                     for strategy, ratio in [("full", None), *strategies]:
                         row = baseline if strategy == "full" else request(
@@ -445,5 +464,6 @@ if __name__ == "__main__":
     parser.add_argument("--ratios", type=int, nargs="+", choices=RATIOS, default=RATIOS)
     parser.add_argument("--check-rope", action="store_true")
     parser.add_argument("--only-case", help="Run one of the generated workload IDs")
+    parser.add_argument("--checksum-cases", nargs="+", help="Pair checksum on/off on these workloads")
     parser.add_argument("--logprobs", type=int, default=0, help="Save top-k logprobs per generated token")
     run(parser.parse_args())
