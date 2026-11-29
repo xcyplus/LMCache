@@ -1,4 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
+# Standard
+import os
+
 # Third Party
 from vllm.attention import Attention
 from vllm.v1.attention.backends.flash_attn import FlashAttentionImpl
@@ -24,6 +27,12 @@ class LMCFlashAttnBackend(AttentionInterface):
     ):
         self.vllm_attn = vllm_attn
         self.vllm_attn_impl: FlashAttentionImpl = vllm_attn.impl
+        self.use_flex_attention = os.environ.get("LMCACHE_DOCUMENT_KV_FLEX_ATTENTION") == "1"
+        self.selected_query_batch_size = int(
+            os.environ.get("LMCACHE_DOCUMENT_KV_QUERY_BATCH_SIZE", "2048")
+        )
+        if self.selected_query_batch_size < 1:
+            raise ValueError("LMCACHE_DOCUMENT_KV_QUERY_BATCH_SIZE must be positive")
 
         # TODO(Jiayi): remove this hardcode
         self.aot_schedule = False
@@ -108,6 +117,7 @@ class LMCFlashAttnBackend(AttentionInterface):
         value: torch.Tensor,
         output: torch.Tensor,
         positions: torch.Tensor,
+        attn_metadata: LMCFlashAttnMetadata,
     ) -> torch.Tensor:
         """Apply causal attention at the original positions of selected queries."""
         if (
@@ -115,13 +125,21 @@ class LMCFlashAttnBackend(AttentionInterface):
             or self.vllm_attn_impl.logits_soft_cap
         ):
             raise ValueError("Selected attention requires plain scaled dot-product scores")
+        left_window, _ = self.vllm_attn_impl.sliding_window
+        if self.use_flex_attention:
+            from lmcache.v1.compute.attention.flex_attn import forward_selected_flex
+
+            return forward_selected_flex(
+                query, key, value, output, positions, attn_metadata,
+                self.vllm_attn_impl.scale, left_window,
+            )
         key_positions = torch.arange(key.size(0), device=query.device)
         key = key.transpose(0, 1).unsqueeze(0)
         value = value.transpose(0, 1).unsqueeze(0)
-        left_window, _ = self.vllm_attn_impl.sliding_window
         # Limit temporary attention masks, including on long prompts.
-        for start in range(0, len(positions), 128):
-            end = start + 128
+        query_batch_size = self.selected_query_batch_size
+        for start in range(0, len(positions), query_batch_size):
+            end = start + query_batch_size
             query_positions = positions[start:end, None]
             allowed = key_positions <= query_positions
             if left_window >= 0:

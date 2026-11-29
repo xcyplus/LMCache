@@ -38,3 +38,45 @@ worker 先查询各版本文档键，串行执行 mmap、归档元数据反序�
 首先优化稀疏 Attention、校验和 H2D。全局同步限制了搬运重叠，
 但等待时间本身不是额外的 GPU 计算。mmap 建立、元数据反序列化和
 KV 合并在此案例中占比较小。
+
+## 长文档暖缓存对照
+
+前述三文档请求在 BF16、vLLM 0.10.0、PyTorch 2.7.1 和 Triton 3.3.1
+下复测。15% 重算选中 1,925 个 query。单独关闭命中读取时的 SHA-256，
+TTFT 中位数从 3,605 ms 降至 2,512 ms。实验开关保留写入时的校验值，
+读取时仍检查缓存标识、token 数和张量布局。默认启用内容校验。
+
+下表为关闭读取校验后同轮的三次暖缓存测量。延迟取中位数，额外显存为
+PyTorch 请求峰值分配量减去请求开始前的分配量。
+
+| 实现 | TTFT（ms） | CacheBlend GPU（ms） | 请求额外峰值（GiB） |
+| --- | ---: | ---: | ---: |
+| Full Prefill | 1,475 | — | 1.27 |
+| SDPA，512 query 每组 | 1,714 | 1,646 | 2.57 |
+| SDPA，2048 query 每组 | 1,629 | 1,562 | 7.34 |
+| FlexAttention + BlockMask | 442 | 375 | 1.42 |
+
+FlexAttention 按原始 query 位置应用因果限制，并在同一请求内复用
+BlockMask。稳态请求的构造时间中位数为 2.29 ms，计入 TTFT。用相同
+Q/K/V 逐层对照已有路径，31 个部分重算层的最大相对 RMS 误差为 0.157%。
+三次生成均与 Full Prefill 逐 token 一致。该实验覆盖单请求暖缓存，
+未测逐层最终 KV 或显存分项。
+
+在 LMCache 根目录运行以下命令复测。`--data` 接收 Phase 3 的
+HotpotQA JSON，`--output` 需要尚未创建的目录。每轮还记录全量 Prefill
+和直接复用两条对照，查看 `rows.jsonl` 中 `strategy=blend` 的 15% 记录。
+
+```bash
+LMCACHE_DOCUMENT_KV_FLEX_ATTENTION=1 \
+LMCACHE_DOCUMENT_KV_SKIP_CHECKSUM=1 \
+python examples/blend_kv_v1/phase3_sweep.py \
+  --data "$DATA" --model "$MODEL" --model-version mistral-7b-instruct-v0.2-local \
+  --ssd "$DOC_KV" --output "$RESULTS" --cases 6 \
+  --only-case 5a828c8355429966c78a6a50:multi --ratios 15 --repeats 3
+```
+
+设 `LMCACHE_DOCUMENT_KV_FLEX_ATTENTION=0` 并设置
+`LMCACHE_DOCUMENT_KV_QUERY_BATCH_SIZE=512` 或 `2048` 可复测显式掩码。
+FlexAttention 默认关闭。SDPA 分组上限默认 2048，受显存约束时可设为 512。
+加 `--checksum-cases 5a828c8355429966c78a6a50:multi` 可在同进程配对测量
+SHA-256 开关两态。
