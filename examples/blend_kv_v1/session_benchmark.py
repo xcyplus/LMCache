@@ -3,6 +3,7 @@
 
 import argparse
 from collections import Counter, defaultdict
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -182,6 +183,37 @@ def percentile(values, p95=True):
     if len(values) == 1:
         return values[0]
     return quantiles(values, n=100, method="inclusive")[94] if p95 else median(values)
+
+
+@contextmanager
+def profile_kv_copies(enabled, kv_width):
+    if not enabled:
+        yield {}
+        return
+    import torch
+
+    events, results = [], {}
+    original = torch.Tensor.copy_
+
+    def copy(dst, src, *args, **kwargs):
+        if not (dst.is_cuda and src.device.type == "cpu" and src.ndim == 2 and src.size(1) == kv_width):
+            return original(dst, src, *args, **kwargs)
+        begin = torch.cuda.Event(enable_timing=True)
+        end = torch.cuda.Event(enable_timing=True)
+        begin.record()
+        value = original(dst, src, *args, **kwargs)
+        end.record()
+        events.append((begin, end, src.nbytes))
+        return value
+
+    with patch.object(torch.Tensor, "copy_", copy):
+        yield results
+    torch.cuda.synchronize()
+    results.update(
+        explicit_kv_h2d_ms=sum(a.elapsed_time(b) for a, b, _ in events),
+        explicit_kv_h2d_bytes=sum(size for _, _, size in events),
+        explicit_kv_h2d_copies=len(events),
+    )
 
 
 def run_sessions(engine, inputs, concurrency, strategy, max_tokens, scope):
@@ -367,7 +399,11 @@ def benchmark(args):
                     log.blends.clear()
                     torch.cuda.reset_peak_memory_stats()
                     cpu_before = counters(args.device)
-                    with Resources() as samples:
+                    with (
+                        Resources() as samples,
+                        profile_kv_copies(args.profile_h2d and store is not None,
+                                          store.kv_heads * store.head_size if store else 0) as h2d,
+                    ):
                         rows, row_stats = run_sessions(
                             engine, workload, concurrency, args.strategy, args.max_new_tokens, scope
                         )
@@ -404,7 +440,7 @@ def benchmark(args):
                     first_wave = [key for item in layout[:concurrency] for key in item]
                     prefix_counts = [row["cached_prefix_tokens"] for row in rows]
                     summary = dict(
-                        **state_stats, **row_stats, **delta,
+                        **state_stats, **row_stats, **delta, **h2d,
                         requests_per_s=len(rows) / elapsed, output_tokens_per_s=output_tokens / elapsed,
                         output_tokens=output_tokens, em=mean(row["em"] for row in rows),
                         f1=mean(row["f1"] for row in rows),
@@ -415,6 +451,7 @@ def benchmark(args):
                         first_wave_duplicate_prefills=sum(n - 1 for n in first_wave_builds.values()) if store else None,
                         logical_kv_read_bytes=hits * args.doc_tokens * 131072 if store else None,
                         logical_kv_write_bytes=sum(builds.values()) * args.doc_tokens * 131072 if store else None,
+                        logical_kv_h2d_bytes=size * args.doc_tokens * 131072 if store else None,
                         input_prompt_tokens_per_s=sum(row["prompt_tokens"] for row in rows) / elapsed,
                         native_prefill_tokens_per_s=(
                             sum(row["prompt_tokens"] - n for row, n in zip(rows, prefix_counts, strict=True)) / elapsed
@@ -467,4 +504,5 @@ if __name__ == "__main__":
     parser.add_argument("--seed", type=int, default=401)
     parser.add_argument("--core-matrix", action="store_true")
     parser.add_argument("--skip-uniform-50", action="store_true")
+    parser.add_argument("--profile-h2d", action="store_true")
     benchmark(parser.parse_args())
