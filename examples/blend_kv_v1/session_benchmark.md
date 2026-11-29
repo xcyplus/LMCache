@@ -64,3 +64,41 @@ for strategy in full doccache lmcache cacheblend; do
 done
 python examples/blend_kv_v1/session_report.py /tmp/session-results /tmp/session-figures
 ```
+
+## RTX 4090 核心实测
+
+Mistral-7B-Instruct-v0.2、BF16、vLLM 0.10.0。50 个配置、四种策略、
+每配置两轮、每轮固定 16 条请求，共 6,400 条正式记录。所有轮次均达到
+设定的最大在途数，四种策略的合成代码词题 EM/F1 都为 100%。
+
+| Zipf、80% 轨迹重复、有限预热、16 Session | req/s | TTFT P95 | GPU 利用率采样 |
+| --- | ---: | ---: | ---: |
+| Full Prefill | 5.18 | 3.05 s | 81% |
+| LMCache | 7.04 | 2.22 s | 94% |
+| CacheBlend | 4.72 | 3.34 s | 91% |
+| DocCache | 2.28 | 6.97 s | 52% |
+
+该组 DocCache 实际命中率为 89.3%，进程观测到的物理读取量为零。
+DocCache 相对 Full Prefill 的最高吞吐比为 0.470，出现在均匀分布、
+80% 重复、有限预热、1 Session。50 个配置均未达到吞吐持平，
+40 轮配对冷启动均未在 16 请求的观测窗口内回本。16 Session 冷启动
+首波最多有 45 次重复文档访问，整个单 worker 测试观测到的重复独立
+Prefill 次数为零。
+
+16 Session、均匀分布、50% 重复的有限预热组，DocCache 每请求的
+读盘与校验、独立 Prefill、写盘和融合分项中位数约为 103、118、290
+和 197 ms。各分项中位数不能直接相加。H2D 单独使用 CUDA event
+校准，Zipf 80% 的 16 请求试验每轮显式搬运 3.5 GiB，1 Session
+和 16 Session 的事件区间合计分别为 716.6 和 691.3 ms。
+GPU 利用率及物理读取计数显示，当前路径的瓶颈包含逐请求同步准备、
+页缓存扫描、H2D 和全量融合。冷启动中的同步写入会增加这一开销。
+
+补充全命中对照使用 Zipf 80%、16 Session、固定 64 条请求和两轮。
+DocCache 预建全部目标文档，实测 100% 命中且两轮物理读取量为零。
+吞吐为 2.66 req/s，对照 Full Prefill 为 5.31 req/s。两者 F1 都为
+100%，TTFT P95 分别为 6.39 和 2.50 秒。这个较长的全命中对照排除了
+正式请求中的独立 Prefill 和 SSD 写入对吞吐差距的影响。
+
+另在专用的 16 请求全命中试验中，只对本轮新建缓存文件请求内核释放页缓存。
+进程和块设备均记录到约 704 MiB 物理读，文档缓存仍为 100% 命中。
+文档命中率与底层物理读是独立指标。该轮同时开启 H2D 校准，未用于主矩阵排名。

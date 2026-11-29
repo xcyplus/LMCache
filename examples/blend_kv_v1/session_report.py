@@ -194,7 +194,7 @@ def analyze(data, out):
     fig, ax = plt.subplots(figsize=(8, 4.6))
     plot_series(ax, "requests_per_s")
     ax.set(title="Serving throughput under concurrent RAG requests", ylabel="Requests/s")
-    ax.legend(frameon=False)
+    ax.legend(loc="upper center", bbox_to_anchor=(.5, -.20), ncol=4, frameon=False)
     save(fig, "01-throughput.png", "Uniform trace · 50% repeated documents · limited prewarm")
 
     fig, axes = plt.subplots(1, 2, figsize=(9, 4.4))

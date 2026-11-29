@@ -364,6 +364,9 @@ def benchmark(args):
     try:
         llm.generate(["Warm CUDA kernels."], SamplingParams(max_tokens=1), use_tqdm=False)
         engine = llm.llm_engine
+        # vLLM 0.10's aggregate logger expects scheduler stats even on
+        # chunked-prefill steps with no output. Keep request stats enabled.
+        engine.stat_logger = None
         connector = get_kv_transfer_group()._lmcache_engine if args.strategy != "full" else None
         store = connector.document_kv_store if args.strategy == "doccache" else None
         bytes_per_token = (
