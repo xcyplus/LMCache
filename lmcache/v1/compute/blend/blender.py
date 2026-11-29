@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Standard
 import os
+import time
 from typing import Optional
 
 # Third Party
@@ -10,6 +11,12 @@ import torch
 from lmcache.logging import init_logger
 from lmcache.v1.compute.blend.metadata import LMCBlendCommonMetadata, LMCBlendMetadata
 from lmcache.v1.compute.models.utils import infer_model_from_vllm
+from lmcache.v1.document_kv import DocumentKVStore, DocumentSpan
+from lmcache.v1.memory_management import (
+    MemoryFormat,
+    MemoryObjMetadata,
+    TensorMemoryObj,
+)
 
 logger = init_logger(__name__)
 
@@ -49,6 +56,91 @@ class LMCBlender:
             imp_indices=None,
             attn_mask=None,
             positions=None,
+        )
+        self.document_reuse_mask: Optional[torch.Tensor] = None
+
+    @torch.inference_mode()
+    def blend_document(
+        self,
+        tokens: torch.Tensor,
+        document: DocumentSpan,
+        store: DocumentKVStore,
+        request_id: str,
+        **kwargs,
+    ) -> None:
+        """Build or load raw KV, then materialize the adapted request prefix."""
+        document_tokens = tokens[document.start : document.end]
+        key = store.key(document.document_id, document_tokens.tolist())
+        started = time.perf_counter()
+        layers = store.load(key, len(document_tokens))
+        read_seconds = time.perf_counter() - started
+        hit = layers is not None
+        prefill_seconds = write_seconds = 0.0
+        if layers is None:
+            captured = []
+
+            def capture_kv(k: torch.Tensor, v: torch.Tensor) -> None:
+                captured.append(torch.stack((k, v)).cpu())
+
+            started = time.perf_counter()
+            for _ in self.layerwise_model.compute_layer(
+                document_tokens, capture_kv=capture_kv
+            ):
+                pass
+            prefill_seconds = time.perf_counter() - started
+            started = time.perf_counter()
+            store.save(key, len(document_tokens), captured)
+            write_seconds = time.perf_counter() - started
+            layers = captured
+
+        started = time.perf_counter()
+        prefix_length = len(tokens) - 1
+        start, end = document.start, min(document.end, prefix_length)
+        mask = torch.zeros(
+            prefix_length, dtype=torch.bool, device=kwargs["slot_mapping"].device
+        )
+        mask[start:end] = True
+        positions = torch.arange(end - start)
+        consumer = self.gpu_connector.batched_to_gpu(
+            [start], [end], blend_token_range=(0, prefix_length), **kwargs
+        )
+        executor = self.layerwise_model.compute_layer(tokens[:prefix_length])
+        self.document_reuse_mask = mask
+        try:
+            next(consumer)
+            for layer in layers:
+                tensor = layer[:, : end - start].contiguous()
+                metadata = MemoryObjMetadata(
+                    shape=tensor.shape,
+                    dtype=tensor.dtype,
+                    address=0,
+                    phy_size=tensor.nbytes,
+                    ref_count=1,
+                    fmt=MemoryFormat.KV_2TD,
+                )
+                metadata.old_positions = positions
+                consumer.send([TensorMemoryObj(tensor.flatten(), metadata)])
+                next(executor)
+            next(consumer)
+            recomputed = self.metadata.imp_indices.numel()
+        finally:
+            try:
+                consumer.close()
+            finally:
+                executor.close()
+                self.metadata.clean()
+                self.document_reuse_mask = None
+        logger.info(
+            "DocCache req=%s key=%s hit=%s read_ms=%.2f prefill_ms=%.2f "
+            "write_ms=%.2f blend_ms=%.2f selected_tokens=%d",
+            request_id,
+            key,
+            hit,
+            read_seconds * 1000,
+            prefill_seconds * 1000,
+            write_seconds * 1000,
+            (time.perf_counter() - started) * 1000,
+            recomputed,
         )
 
     def process_qkv(
@@ -104,7 +196,17 @@ class LMCBlender:
             # TODO(Jiayi): remove `[0]` hardcode
             topk_num = int(total_len * self.common_metadata.recomp_ratios[0])
 
-            top_indices = torch.topk(diff_k, k=topk_num).indices
+            if self.document_reuse_mask is None:
+                top_indices = torch.topk(diff_k, k=topk_num).indices
+            else:
+                reusable = torch.where(self.document_reuse_mask)[0]
+                required = torch.where(~self.document_reuse_mask)[0]
+                count = int(len(reusable) * self.common_metadata.recomp_ratios[0])
+                if len(required) == 0:
+                    count = max(1, count)
+                selected = reusable[torch.topk(diff_k[reusable], k=count).indices]
+                top_indices = torch.cat((required, selected))
+                topk_num = len(top_indices)
             top_indices, _ = torch.sort(top_indices)
 
             k, v = k[top_indices], v[top_indices]
@@ -126,6 +228,10 @@ class LMCBlender:
             old_v[self.metadata.imp_indices] = v
             return q, old_k, old_v, residual, attn_output, attn_metadata
         else:
+            if self.document_reuse_mask is not None:
+                required = ~self.document_reuse_mask
+                old_k[required] = k[required]
+                old_v[required] = v[required]
             return q, k, v, residual, attn_output, attn_metadata
 
     # NOTE(Jiayi): Exposing this `blend_layer` interface as we might

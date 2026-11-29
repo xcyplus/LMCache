@@ -2,6 +2,7 @@
 # Standard
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Optional, Union
+import json
 import os
 
 # Third Party
@@ -28,6 +29,13 @@ from lmcache.integration.vllm.vllm_adapter import init_lmcache_engine
 from lmcache.logging import init_logger
 from lmcache.utils import _lmcache_nvtx_annotate
 from lmcache.v1.compute.blend import LMCBlenderBuilder
+from lmcache.v1.document_kv import (
+    DOCUMENT_KV_DIR_ENV,
+    DOCUMENT_KV_PARAMS,
+    DOCUMENT_KV_VERSION_ENV,
+    DocumentKVStore,
+    DocumentSpan,
+)
 from lmcache.v1.lookup_client import LookupClientFactory
 from lmcache.v1.offload_server.zmq_server import ZMQOffloadServer
 from lmcache.v1.storage_backend.connector.nixl_connector_v3 import (
@@ -54,6 +62,7 @@ class LoadSpec:
     lmcache_cached_tokens: int
     # Whether the scheduler allow us to load the tokens
     can_load: bool
+    document: Optional[DocumentSpan] = None
 
 
 @dataclass
@@ -100,6 +109,7 @@ class RequestTracker:
     # Multimodal hashes and positions
     mm_hashes: Optional[list[str]] = None
     mm_positions: Optional[list["PlaceholderRange"]] = None
+    document_request: bool = False
 
     @staticmethod
     def from_new_request(
@@ -330,6 +340,51 @@ class LMCacheConnectorV1Impl:
         self.kv_role = vllm_config.kv_transfer_config.kv_role
 
         config = lmcache_get_config()
+        self.document_kv_dir = os.environ.get(DOCUMENT_KV_DIR_ENV) or None
+        self.document_kv_store: Optional[DocumentKVStore] = None
+        model_config = vllm_config.model_config
+        parallel_config = vllm_config.parallel_config
+        self._max_model_len = model_config.max_model_len
+        if self.document_kv_dir:
+            model_version = os.environ.get(DOCUMENT_KV_VERSION_ENV)
+            model_version = (model_version or "").strip()
+            if not model_version:
+                model_version = getattr(model_config.hf_config, "_commit_hash", None)
+            if not model_version:
+                raise ValueError(
+                    f"Set {DOCUMENT_KV_VERSION_ENV} to the model weights version"
+                )
+            if (
+                not config.enable_blending
+                or not config.use_layerwise
+                or config.enable_nixl
+                or config.enable_xpyd
+                or self.kv_role != "kv_both"
+                or not model_config.enforce_eager
+                or model_config.quantization is not None
+                or vllm_config.lora_config is not None
+                or vllm_config.speculative_config is not None
+                or vllm_config.cache_config.enable_prefix_caching
+                or getattr(vllm_config.scheduler_config, "async_scheduling", False)
+                or parallel_config.tensor_parallel_size != 1
+                or parallel_config.pipeline_parallel_size != 1
+                or getattr(parallel_config, "data_parallel_size", 1) != 1
+            ):
+                raise ValueError(
+                    "DocCache requires an eager, single-worker, unquantized model "
+                    "with layerwise CacheBlend and vLLM prefix caching disabled"
+                )
+            self._document_model_identity = json.dumps(
+                [
+                    model_config.model,
+                    model_version,
+                    model_config.revision,
+                    model_config.hf_config.to_dict(),
+                    str(model_config.dtype),
+                ],
+                sort_keys=True,
+                separators=(",", ":"),
+            )
         self.layerwise_retrievers = []
         if role == KVConnectorRole.SCHEDULER:
             # Create lookup client using factory
@@ -349,7 +404,7 @@ class LMCacheConnectorV1Impl:
             self.use_layerwise = config.use_layerwise
             self.enable_blending = config.enable_blending
 
-            if self.enable_blending:
+            if self.enable_blending and self.document_kv_dir is None:
                 self.blender = LMCBlenderBuilder.get_or_create(
                     ENGINE_NAME,
                     self.lmcache_engine,
@@ -401,6 +456,43 @@ class LMCacheConnectorV1Impl:
 
         self.force_skip_save = bool(os.environ.get("LMCACHE_FORCE_SKIP_SAVE", False))
 
+    def _init_document_blender(self) -> None:
+        from vllm.v1.attention.backends.flash_attn import FlashAttentionImpl
+
+        assert self.document_kv_dir is not None
+        assert self.lmcache_engine is not None
+        self.blender = LMCBlenderBuilder.get_or_create(
+            ENGINE_NAME, self.lmcache_engine, self.lmcache_engine.gpu_connector
+        )
+        model = self.blender.layerwise_model
+        rotary = model.vllm_model.model.layers[0].self_attn.rotary_emb
+        metadata = self.lmcache_engine.metadata
+        if any(
+            not isinstance(attention.vllm_attn_impl, FlashAttentionImpl)
+            for attention in model.lmc_attn_layers
+        ):
+            raise ValueError("DocCache requires the vLLM FlashAttention backend")
+        if (
+            model.num_layers < 2
+            or type(rotary).__name__ != "RotaryEmbedding"
+            or rotary.rotary_dim != rotary.head_size
+            or model.fused_rotary_emb is None
+            or metadata.kv_dtype != rotary.dtype
+            or not 0 <= self.blender.common_metadata.recomp_ratios[0] <= 1
+        ):
+            raise ValueError(
+                "DocCache requires standard full-head RoPE, model-dtype KV, "
+                "at least two layers and a recompute ratio in [0, 1]"
+            )
+        self.document_kv_store = DocumentKVStore(
+            self.document_kv_dir,
+            self._document_model_identity,
+            metadata.kv_shape[0],
+            metadata.kv_shape[-2],
+            metadata.kv_shape[-1],
+            metadata.kv_dtype,
+        )
+
     def _init_kv_caches_from_forward_context(self, forward_context: "ForwardContext"):
         for layer_name in forward_context.no_compile_layers:
             attn_layer = forward_context.no_compile_layers[layer_name]
@@ -448,6 +540,8 @@ class LMCacheConnectorV1Impl:
 
         assert self.lmcache_engine is not None
 
+        if self.document_kv_dir and self.document_kv_store is None:
+            self._init_document_blender()
         self.lmcache_engine.post_init(kvcaches=kvcaches)
 
         for idx, request in enumerate(metadata.requests):
@@ -473,6 +567,22 @@ class LMCacheConnectorV1Impl:
             token_mask[:masked_token_count] = False
 
             lmcache_cached_tokens = request.load_spec.lmcache_cached_tokens
+            if request.load_spec.document is not None:
+                assert self.document_kv_store is not None
+                if (
+                    not request.is_last_prefill
+                    or lmcache_cached_tokens != len(tokens) - 1
+                ):
+                    raise RuntimeError("DocCache requires the complete scheduled prompt")
+                self.blender.blend_document(
+                    tokens,
+                    request.load_spec.document,
+                    self.document_kv_store,
+                    request.req_id,
+                    kvcaches=kvcaches,
+                    slot_mapping=slot_mapping,
+                )
+                continue
             if self.use_layerwise:
                 sync = True
                 # NOTE(Jiayi): Perform blending before layerwise prefix caching
@@ -772,6 +882,27 @@ class LMCacheConnectorV1Impl:
         ):
             return 0
 
+        params = getattr(request, "kv_transfer_params", None) or {}
+        if DOCUMENT_KV_PARAMS in params:
+            if not self.document_kv_dir:
+                raise ValueError(f"Set {DOCUMENT_KV_DIR_ENV} to enable DocCache")
+            # A resumed request can run ordinary prefill after losing its paged KV.
+            if request.request_id in self._request_trackers:
+                return 0
+            if request.mm_hashes or num_computed_tokens or "disagg_spec" in params:
+                raise ValueError("DocCache requires an uncached, text-only request")
+            prompt_length = len(request.prompt_token_ids)
+            if prompt_length > self._max_model_len:
+                raise ValueError("DocCache prompt exceeds the model context length")
+            document = DocumentSpan.from_metadata(
+                params[DOCUMENT_KV_PARAMS], prompt_length
+            )
+            prefix_length = prompt_length - 1
+            self.load_specs[request.request_id] = LoadSpec(
+                0, prefix_length, False, document
+            )
+            return prefix_length
+
         token_ids = torch.tensor(request.prompt_token_ids)
 
         # If the request has multimodal hashes, apply them to the token ids
@@ -908,10 +1039,12 @@ class LMCacheConnectorV1Impl:
         for finished_req_id in scheduler_output.finished_req_ids:
             self._request_trackers.pop(finished_req_id, None)
             self._unfinished_requests.pop(finished_req_id, None)
+            self.load_specs.pop(finished_req_id, None)
 
         for request in scheduler_output.scheduled_new_reqs:
             # Right now, we only load KV for new requests
             load_spec = self.load_specs.pop(request.req_id, None)
+            document_request = load_spec is not None and load_spec.document is not None
             num_tokens_to_compute = (
                 request.num_computed_tokens
                 + scheduler_output.num_scheduled_tokens[request.req_id]
@@ -924,6 +1057,7 @@ class LMCacheConnectorV1Impl:
                 num_tokens_to_compute,
                 lmcache_cached_tokens,
             )
+            request_tracker.document_request = document_request
             self._request_trackers[request.req_id] = request_tracker
 
             req_meta = ReqMeta.from_request_tracker(
@@ -931,8 +1065,9 @@ class LMCacheConnectorV1Impl:
                 self._block_size,
                 self._lmcache_chunk_size,
                 load_spec=load_spec,
-                skip_save=force_skip_save,
-                discard_partial_chunks=self._discard_partial_chunks,
+                skip_save=force_skip_save or document_request,
+                discard_partial_chunks=self._discard_partial_chunks
+                and not document_request,
             )
             if req_meta is not None:
                 meta.add_request(req_meta)
@@ -945,6 +1080,8 @@ class LMCacheConnectorV1Impl:
         if isinstance(cached_reqs, list):
             for i, req in enumerate(cached_reqs):
                 request_tracker = self._request_trackers[req.req_id]
+                if request_tracker.document_request:
+                    continue
                 request_tracker.update(req.new_token_ids, req.new_block_ids)
 
                 req_meta = ReqMeta.from_request_tracker(
@@ -961,6 +1098,8 @@ class LMCacheConnectorV1Impl:
 
         for i, req_id in enumerate(cached_reqs.req_ids):
             request_tracker = self._request_trackers[req_id]
+            if request_tracker.document_request:
+                continue
             num_new_tokens = scheduler_output.num_scheduled_tokens[req_id]
             if request := self._unfinished_requests.get(req_id):
                 num_current_tokens = len(request_tracker.token_ids)
@@ -996,6 +1135,7 @@ class LMCacheConnectorV1Impl:
         request: "Request",
         block_ids: list[int],
     ) -> tuple[bool, Optional[dict[str, Any]]]:
+        self.load_specs.pop(request.request_id, None)
         params = (
             request.kv_transfer_params
             if hasattr(request, "kv_transfer_params")

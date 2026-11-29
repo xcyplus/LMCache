@@ -400,124 +400,133 @@ class VLLMBufferLayerwiseGPUConnector(GPUConnectorInterface):
 
         slot_mapping: torch.Tensor = kwargs["slot_mapping"]
 
-        num_all_tokens = ends[-1] - starts[0]
-        slot_mapping_full = slot_mapping[starts[0] : ends[-1]]
+        # The document blender also computes gaps before and after loaded spans.
+        blend_token_range = kwargs.get("blend_token_range")
+        buf_start, buf_end = (
+            blend_token_range
+            if blend_token_range is not None
+            else (starts[0], ends[-1])
+        )
+        num_all_tokens = buf_end - buf_start
+        slot_mapping_full = slot_mapping[buf_start:buf_end]
 
         # compute gap positions
         gap_mask = torch.ones(
             num_all_tokens, dtype=torch.bool, device=slot_mapping_full.device
         )
-        buf_offset = starts[0]
+        buf_offset = buf_start
 
         for start, end in zip(starts, ends, strict=False):
             gap_mask[start - buf_offset : end - buf_offset] = False
 
         self.current_gap_positions = torch.where(gap_mask)[0]
 
-        buf_offset = starts[0]
         if self.cache_positions:
             new_positions_full = torch.arange(
-                starts[0], ends[-1], dtype=torch.int64, device=self.kvcaches[0].device
+                buf_start, buf_end, dtype=torch.int64, device=self.kvcaches[0].device
             )
 
         buffer_shape = self.get_shape(num_all_tokens)
         compute_gpu_buffer_obj = self.gpu_buffer_allocator.allocate(
             buffer_shape, self.dtype, MemoryFormat.KV_2TD
         )
-        load_gpu_buffer_obj = self.gpu_buffer_allocator.allocate(
-            buffer_shape, self.dtype, MemoryFormat.KV_2TD
-        )
-        assert compute_gpu_buffer_obj is not None, (
-            "Failed to allocate GPU buffer in GPUConnector"
-        )
-        assert load_gpu_buffer_obj is not None, (
-            "Failed to allocate GPU buffer in GPUConnector"
-        )
-        assert compute_gpu_buffer_obj.tensor is not None
-        assert load_gpu_buffer_obj.tensor is not None
-
-        # current_stream = torch.cuda.current_stream()
-
-        if self.cache_positions:
-            old_positions_full = torch.zeros(
-                (num_all_tokens,), dtype=torch.int64, device=self.kvcaches[0].device
+        load_gpu_buffer_obj = None
+        completed = False
+        try:
+            load_gpu_buffer_obj = self.gpu_buffer_allocator.allocate(
+                buffer_shape, self.dtype, MemoryFormat.KV_2TD
             )
-        for layer_id in range(self.num_layers + 2):
-            if layer_id > 1:
-                lmc_ops.single_layer_kv_transfer(
-                    self.buffer_mapping[layer_id - 2].tensor,
-                    self.kvcaches[layer_id - 2][0],
-                    self.kvcaches[layer_id - 2][1],
-                    slot_mapping_full,
-                    False,
-                    False,  # shape is [2, num_tokens, hidden_dim]
+            assert compute_gpu_buffer_obj is not None, (
+                "Failed to allocate GPU buffer in GPUConnector"
+            )
+            assert load_gpu_buffer_obj is not None, (
+                "Failed to allocate GPU buffer in GPUConnector"
+            )
+            assert compute_gpu_buffer_obj.tensor is not None
+            assert load_gpu_buffer_obj.tensor is not None
+
+            if self.cache_positions:
+                old_positions_full = torch.zeros(
+                    (num_all_tokens,), dtype=torch.int64, device=self.kvcaches[0].device
                 )
-                del self.buffer_mapping[layer_id - 2]
+            for layer_id in range(self.num_layers + 2):
+                if layer_id > 1:
+                    lmc_ops.single_layer_kv_transfer(
+                        self.buffer_mapping[layer_id - 2].tensor,
+                        self.kvcaches[layer_id - 2][0],
+                        self.kvcaches[layer_id - 2][1],
+                        slot_mapping_full,
+                        False,
+                        False,  # shape is [2, num_tokens, hidden_dim]
+                    )
+                    del self.buffer_mapping[layer_id - 2]
 
-                logger.debug(f"Finished loading layer {layer_id - 2} into paged memory")
+                    logger.debug(f"Finished loading layer {layer_id - 2} into paged memory")
 
-            if layer_id > 0 and layer_id <= self.num_layers:
-                # NOTE: wait until both compute and load streams are done
-                torch.cuda.synchronize()
+                if layer_id > 0 and layer_id <= self.num_layers:
+                    # NOTE: wait until both compute and load streams are done
+                    torch.cuda.synchronize()
 
-                # ping-pong the buffers
-                compute_gpu_buffer_obj, load_gpu_buffer_obj = (
-                    load_gpu_buffer_obj,
-                    compute_gpu_buffer_obj,
-                )
-
-                if self.cache_positions:
-                    assert compute_gpu_buffer_obj.tensor is not None
-
-                    compute_gpu_buffer_obj.tensor[0] = self.fused_rotary_emb(
-                        old_positions_full,
-                        new_positions_full,
-                        compute_gpu_buffer_obj.tensor[0],
+                    # ping-pong the buffers
+                    compute_gpu_buffer_obj, load_gpu_buffer_obj = (
+                        load_gpu_buffer_obj,
+                        compute_gpu_buffer_obj,
                     )
 
-                # gap zeroing after RoPE
-                if self.current_gap_positions.numel():
-                    compute_gpu_buffer_obj.tensor[:, self.current_gap_positions] = 0.0
+                    if self.cache_positions:
+                        assert compute_gpu_buffer_obj.tensor is not None
 
-                self.buffer_mapping[layer_id - 1] = compute_gpu_buffer_obj
+                        compute_gpu_buffer_obj.tensor[0] = self.fused_rotary_emb(
+                            old_positions_full,
+                            new_positions_full,
+                            compute_gpu_buffer_obj.tensor[0],
+                        )
 
-                logger.debug(f"Finished loading layer {layer_id - 1} into buffer")
+                    # gap zeroing after RoPE
+                    if self.current_gap_positions.numel():
+                        compute_gpu_buffer_obj.tensor[:, self.current_gap_positions] = 0.0
 
-            if layer_id < self.num_layers:
-                memory_objs_layer = yield
+                    self.buffer_mapping[layer_id - 1] = compute_gpu_buffer_obj
 
-                # memobj -> gpu_buffer
-                with torch.cuda.stream(self.load_stream):
-                    for start, end, memory_obj in zip(
-                        starts, ends, memory_objs_layer, strict=False
-                    ):
-                        assert memory_obj.metadata.fmt == MemoryFormat.KV_2TD
-                        assert load_gpu_buffer_obj.tensor is not None
-                        load_gpu_buffer_obj.tensor[0][
-                            start - buf_offset : end - buf_offset
-                        ].copy_(memory_obj.tensor[0], non_blocking=True)
+                    logger.debug(f"Finished loading layer {layer_id - 1} into buffer")
 
-                        load_gpu_buffer_obj.tensor[1][
-                            start - buf_offset : end - buf_offset
-                        ].copy_(memory_obj.tensor[1], non_blocking=True)
+                if layer_id < self.num_layers:
+                    memory_objs_layer = yield
 
-                        if self.cache_positions and layer_id == 0:
-                            old_positions_full[
+                    # memobj -> gpu_buffer
+                    with torch.cuda.stream(self.load_stream):
+                        for start, end, memory_obj in zip(
+                            starts, ends, memory_objs_layer, strict=False
+                        ):
+                            assert memory_obj.metadata.fmt == MemoryFormat.KV_2TD
+                            assert load_gpu_buffer_obj.tensor is not None
+                            load_gpu_buffer_obj.tensor[0][
                                 start - buf_offset : end - buf_offset
-                            ] = memory_obj.metadata.old_positions
+                            ].copy_(memory_obj.tensor[0], non_blocking=True)
 
-            elif layer_id == self.num_layers:
-                yield
+                            load_gpu_buffer_obj.tensor[1][
+                                start - buf_offset : end - buf_offset
+                            ].copy_(memory_obj.tensor[1], non_blocking=True)
 
-        # free the buffer memory
-        load_gpu_buffer_obj.ref_count_down()
-        compute_gpu_buffer_obj.ref_count_down()
+                            if self.cache_positions and layer_id == 0:
+                                old_positions_full[
+                                    start - buf_offset : end - buf_offset
+                                ] = memory_obj.metadata.old_positions
 
-        assert len(self.buffer_mapping) == 0, (
-            "There are still layers in the buffer mapping after "
-            "releasing the GPU buffers."
-        )
-
+                elif layer_id == self.num_layers:
+                    yield
+            assert not self.buffer_mapping, "Some layers were not copied to paged KV"
+            completed = True
+        finally:
+            try:
+                if blend_token_range is not None or not completed:
+                    torch.cuda.synchronize()
+            finally:
+                self.buffer_mapping.clear()
+                if load_gpu_buffer_obj is not None:
+                    load_gpu_buffer_obj.ref_count_down()
+                if compute_gpu_buffer_obj is not None:
+                    compute_gpu_buffer_obj.ref_count_down()
         yield
 
     # TODO(Jiayi): Reduce repetitive operations in `batched_to_gpu`

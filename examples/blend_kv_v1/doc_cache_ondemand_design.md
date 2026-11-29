@@ -40,3 +40,75 @@
 本阶段完成静态审查。当前 Windows 环境只找到 Microsoft Store 的 Python
 启动别名，未找到 `nvidia-smi`，WSL 没有已安装的发行版。测试和性能均未运行。
 需要在具备 vLLM、CUDA、模型权重和 SSD 路径的环境进行真实闭环验证。
+
+## Phase 1 单文档入口
+
+在 Linux/CUDA 环境中，使用支持标准全维 RoPE 的未量化 Llama 模型。将
+`LMCACHE_DOCUMENT_KV_DIR` 指向 SSD 目录，并设置
+`LMCACHE_DOCUMENT_KV_MODEL_VERSION` 为实际权重版本，例如不可变的模型提交 ID。
+Hugging Face 模型有已解析的提交 ID 时可以省略模型版本变量。本地权重更新时
+需要同步更新该变量。省略目录变量时按原有 LMCache 配置运行。
+
+```bash
+export VLLM_USE_V1=1
+export VLLM_ATTENTION_BACKEND=FLASH_ATTN
+export LMCACHE_ENABLE_BLENDING=true
+export LMCACHE_USE_LAYERWISE=true
+export LMCACHE_DOCUMENT_KV_DIR=/mnt/ssd/doc-kv
+export LMCACHE_DOCUMENT_KV_MODEL_VERSION=checkpoint-v1
+```
+
+```python
+from vllm import LLM, SamplingParams
+from vllm.config import KVTransferConfig
+
+llm = LLM(
+    model="/models/llama",
+    enforce_eager=True,
+    enable_prefix_caching=False,
+    worker_cls="lmcache.integration.vllm.document_kv_worker.DocumentKVWorker",
+    kv_transfer_config=KVTransferConfig(
+        kv_connector="LMCacheConnectorV1", kv_role="kv_both"
+    ),
+)
+tokenizer = llm.get_tokenizer()
+prefix = tokenizer.encode("Document:\n", add_special_tokens=True)
+document = tokenizer.encode("Paris is the capital of France.", add_special_tokens=False)
+suffix = tokenizer.encode("\nQuestion: What is the capital of France?\nAnswer:", add_special_tokens=False)
+params = SamplingParams(
+    temperature=0,
+    max_tokens=8,
+    extra_args={
+        "kv_transfer_params": {
+            "lmcache_document": {
+                "document_id": "france",
+                "start": len(prefix),
+                "end": len(prefix) + len(document),
+            }
+        }
+    },
+)
+llm.generate([{"prompt_token_ids": prefix + document + suffix}], params)
+```
+
+应用应提供最终 token 序列和其中的半开区间。调度端给文档请求预留
+完整前缀的 KV slot，worker 在 vLLM 计算最后一个 Prompt token 前填满
+这些 slot。`DocumentKVWorker` 在权重加载后注册模型，通过 vLLM 的
+`worker_cls` 扩展点接入。
+
+磁盘以文档为单位保存逐层连续 KV 张量和校验和。读路径通过稳定键定位文件，
+可以跨进程重启使用同一目录。CacheBlend 用当前请求的 GPU 缓冲区融合，
+请求级中间结果保留在 GPU paged KV 中。文档请求中其余 token 在融合时重算。
+日志里的 `hit`、`read_ms`、`prefill_ms`、`write_ms`、`blend_ms` 和
+`selected_tokens` 可用于区分构建与复用开销。
+
+以下命令从仓库根目录运行。
+
+```bash
+python -m pytest --noconftest tests/v1/test_document_kv_store.py
+LMCACHE_TEST_DOCUMENT_MODEL=/models/llama python -m pytest --noconftest -s tests/v1/test_document_kv_vllm.py
+```
+
+CUDA 测试覆盖同文档跨 Prompt 位置、首次写入与随后命中、原始文件保留，
+并在全量重算下对比普通 Prefill 的贪心首 token。后续阶段覆盖多文档、
+跨进程同时构建、请求引用、LRU，以及默认重算比例下的质量和性能。
