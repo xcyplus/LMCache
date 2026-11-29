@@ -2,8 +2,11 @@
 """Opt-in single-document CUDA test using a local Llama checkpoint."""
 
 from hashlib import sha256
+from pathlib import Path
 from time import perf_counter
 import os
+import subprocess
+import sys
 
 import pytest
 import torch
@@ -13,15 +16,26 @@ import torch
     not os.environ.get("LMCACHE_TEST_DOCUMENT_MODEL") or not torch.cuda.is_available(),
     reason="requires CUDA and LMCACHE_TEST_DOCUMENT_MODEL",
 )
-def test_document_prefill_then_ssd_hit(tmp_path, monkeypatch):
+def test_document_prefill_then_ssd_hit(tmp_path):
+    # The in-process vLLM engine owns process-global CUDA and ZMQ state.
+    subprocess.run(
+        [sys.executable, str(Path(__file__).resolve()), str(tmp_path)],
+        check=True,
+        timeout=300,
+    )
+
+
+def run_document_cache_smoke(tmp_path, monkeypatch):
     env = {
         "VLLM_USE_V1": "1",
         "VLLM_ENABLE_V1_MULTIPROCESSING": "0",
+        "VLLM_NO_USAGE_STATS": "1",
         "VLLM_ATTENTION_BACKEND": "FLASH_ATTN",
         "LMCACHE_ENABLE_BLENDING": "true",
         "LMCACHE_USE_LAYERWISE": "true",
         "LMCACHE_MAX_LOCAL_CPU_SIZE": "0.1",
         "LMCACHE_FORCE_SKIP_SAVE": "1",
+        "LMCACHE_TRACK_USAGE": "false",
         "LMCACHE_DOCUMENT_KV_DIR": str(tmp_path),
         "LMCACHE_DOCUMENT_KV_MODEL_VERSION": "integration-test-model",
         # At 100% recompute the adapted prefix should match full prefill.
@@ -100,3 +114,8 @@ def test_document_prefill_then_ssd_hit(tmp_path, monkeypatch):
         assert reads == [(published[0].stem, False), (published[0].stem, True)]
     finally:
         LMCacheEngineBuilder.destroy(ENGINE_NAME)
+
+
+if __name__ == "__main__":
+    with pytest.MonkeyPatch.context() as patch:
+        run_document_cache_smoke(Path(sys.argv[1]), patch)
