@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Document identity and persistent KV from an independent prefill."""
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
@@ -14,6 +15,7 @@ import torch
 DOCUMENT_KV_DIR_ENV = "LMCACHE_DOCUMENT_KV_DIR"
 DOCUMENT_KV_VERSION_ENV = "LMCACHE_DOCUMENT_KV_MODEL_VERSION"
 DOCUMENT_KV_PARAMS = "lmcache_document"
+DOCUMENTS_KV_PARAMS = "lmcache_documents"
 
 
 @dataclass(frozen=True)
@@ -34,13 +36,37 @@ class DocumentSpan:
             type(start) is not int
             or type(end) is not int
             or not 0 <= start < end <= prompt_length
-            or start == prompt_length - 1
         ):
-            raise ValueError(
-                "Document span must be within the prompt and cover at least one "
-                "token before its final token"
-            )
+            raise ValueError("Document span must be nonempty and within the prompt")
         return cls(document_id, start, end)
+
+
+def parse_document_spans(
+    params: Mapping[str, object], prompt_length: int
+) -> tuple[DocumentSpan, ...]:
+    """Normalize either request format to nonoverlapping spans in prompt order."""
+    if DOCUMENTS_KV_PARAMS in params:
+        if DOCUMENT_KV_PARAMS in params:
+            raise ValueError("Specify either lmcache_documents or lmcache_document")
+        metadata = params[DOCUMENTS_KV_PARAMS]
+        if not isinstance(metadata, list) or not metadata:
+            raise ValueError("lmcache_documents must be a nonempty list")
+    elif DOCUMENT_KV_PARAMS in params:
+        metadata = [params[DOCUMENT_KV_PARAMS]]
+    else:
+        return ()
+
+    spans = sorted(
+        (DocumentSpan.from_metadata(item, prompt_length) for item in metadata),
+        key=lambda span: span.start,
+    )
+    if any(
+        left.end > right.start for left, right in zip(spans, spans[1:], strict=False)
+    ):
+        raise ValueError("Document spans must not overlap")
+    if spans[0].start == prompt_length - 1:
+        raise ValueError("Document spans must cover a token before the final token")
+    return tuple(spans)
 
 
 class DocumentKVStore:

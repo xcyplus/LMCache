@@ -30,11 +30,13 @@ from lmcache.logging import init_logger
 from lmcache.utils import _lmcache_nvtx_annotate
 from lmcache.v1.compute.blend import LMCBlenderBuilder
 from lmcache.v1.document_kv import (
+    DOCUMENTS_KV_PARAMS,
     DOCUMENT_KV_DIR_ENV,
     DOCUMENT_KV_PARAMS,
     DOCUMENT_KV_VERSION_ENV,
     DocumentKVStore,
     DocumentSpan,
+    parse_document_spans,
 )
 from lmcache.v1.lookup_client import LookupClientFactory
 from lmcache.v1.offload_server.zmq_server import ZMQOffloadServer
@@ -58,11 +60,11 @@ logger = init_logger(__name__)
 class LoadSpec:
     # Number of tokens cached in vLLM
     vllm_cached_tokens: int
-    # Number of tokens that are cached in LMCache
+    # Prefix length LMCache will materialize before the worker forward pass.
     lmcache_cached_tokens: int
     # Whether the scheduler allow us to load the tokens
     can_load: bool
-    document: Optional[DocumentSpan] = None
+    documents: tuple[DocumentSpan, ...] = ()
 
 
 @dataclass
@@ -567,16 +569,16 @@ class LMCacheConnectorV1Impl:
             token_mask[:masked_token_count] = False
 
             lmcache_cached_tokens = request.load_spec.lmcache_cached_tokens
-            if request.load_spec.document is not None:
+            if request.load_spec.documents:
                 assert self.document_kv_store is not None
                 if (
                     not request.is_last_prefill
                     or lmcache_cached_tokens != len(tokens) - 1
                 ):
                     raise RuntimeError("DocCache requires the complete scheduled prompt")
-                self.blender.blend_document(
+                self.blender.blend_documents(
                     tokens,
-                    request.load_spec.document,
+                    request.load_spec.documents,
                     self.document_kv_store,
                     request.req_id,
                     kvcaches=kvcaches,
@@ -883,7 +885,7 @@ class LMCacheConnectorV1Impl:
             return 0
 
         params = getattr(request, "kv_transfer_params", None) or {}
-        if DOCUMENT_KV_PARAMS in params:
+        if DOCUMENT_KV_PARAMS in params or DOCUMENTS_KV_PARAMS in params:
             if not self.document_kv_dir:
                 raise ValueError(f"Set {DOCUMENT_KV_DIR_ENV} to enable DocCache")
             # A resumed request can run ordinary prefill after losing its paged KV.
@@ -894,12 +896,10 @@ class LMCacheConnectorV1Impl:
             prompt_length = len(request.prompt_token_ids)
             if prompt_length > self._max_model_len:
                 raise ValueError("DocCache prompt exceeds the model context length")
-            document = DocumentSpan.from_metadata(
-                params[DOCUMENT_KV_PARAMS], prompt_length
-            )
+            documents = parse_document_spans(params, prompt_length)
             prefix_length = prompt_length - 1
             self.load_specs[request.request_id] = LoadSpec(
-                0, prefix_length, False, document
+                0, prefix_length, False, documents
             )
             return prefix_length
 
@@ -1044,7 +1044,7 @@ class LMCacheConnectorV1Impl:
         for request in scheduler_output.scheduled_new_reqs:
             # Right now, we only load KV for new requests
             load_spec = self.load_specs.pop(request.req_id, None)
-            document_request = load_spec is not None and load_spec.document is not None
+            document_request = load_spec is not None and bool(load_spec.documents)
             num_tokens_to_compute = (
                 request.num_computed_tokens
                 + scheduler_output.num_scheduled_tokens[request.req_id]

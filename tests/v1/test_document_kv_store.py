@@ -5,7 +5,7 @@ import os
 import pytest
 import torch
 
-from lmcache.v1.document_kv import DocumentKVStore, DocumentSpan
+from lmcache.v1.document_kv import DocumentKVStore, DocumentSpan, parse_document_spans
 
 
 @pytest.fixture
@@ -88,9 +88,60 @@ def test_document_span():
         {"document_id": "A", "start": -1, "end": 2},
         {"document_id": "A", "start": 3, "end": 3},
         {"document_id": "A", "start": 2, "end": 6},
-        {"document_id": "A", "start": 4, "end": 5},
     ],
 )
 def test_invalid_document_span(metadata):
     with pytest.raises(ValueError):
         DocumentSpan.from_metadata(metadata, 5)
+
+
+def test_document_spans_sort_and_keep_repeated_ids():
+    spans = parse_document_spans(
+        {
+            "lmcache_documents": [
+                {"document_id": "A", "start": 5, "end": 6},
+                {"document_id": "A", "start": 0, "end": 2},
+                {"document_id": "B", "start": 2, "end": 3},
+            ]
+        },
+        6,
+    )
+    assert spans == (
+        DocumentSpan("A", 0, 2),
+        DocumentSpan("B", 2, 3),
+        DocumentSpan("A", 5, 6),
+    )
+
+
+def test_legacy_document_span():
+    assert parse_document_spans(
+        {"lmcache_document": {"document_id": "A", "start": 0, "end": 3}}, 3
+    ) == (DocumentSpan("A", 0, 3),)
+    assert parse_document_spans({}, 3) == ()
+
+
+@pytest.mark.parametrize(
+    "params",
+    [
+        {"lmcache_documents": []},
+        {"lmcache_documents": None},
+        {"lmcache_documents": {}},
+        {"lmcache_documents": [], "lmcache_document": {}},
+        {"lmcache_document": {"document_id": "A", "start": 4, "end": 5}},
+        {
+            "lmcache_documents": [
+                {"document_id": "A", "start": 0, "end": 3},
+                {"document_id": "B", "start": 2, "end": 4},
+            ]
+        },
+        {
+            "lmcache_documents": [
+                {"document_id": "A", "start": 0, "end": 2},
+                {"document_id": "A", "start": 0, "end": 2},
+            ]
+        },
+    ],
+)
+def test_invalid_document_span_lists(params):
+    with pytest.raises(ValueError):
+        parse_document_spans(params, 5)

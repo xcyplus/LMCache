@@ -131,6 +131,7 @@ class LMCLlamaModel(nn.Module):
                 capture_kv is None
                 and self.blender.document_reuse_mask is not None
                 and self.blender.metadata.imp_indices is not None
+                and q.size(0) != k.size(0)
             ):
                 attn_output = attention.forward_selected(
                     q, k, v, attn_output, self.blender.metadata.imp_indices

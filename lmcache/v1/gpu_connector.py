@@ -344,9 +344,6 @@ class VLLMBufferLayerwiseGPUConnector(GPUConnectorInterface):
 
         self.buffer_mapping = {}
 
-        # track gap positions between blended chunks
-        self.current_gap_positions = None
-
     def get_kv(self, layer_id: int) -> Tuple[torch.Tensor, torch.Tensor]:
         """
         Get the KV cache for the given layer ID.
@@ -419,7 +416,7 @@ class VLLMBufferLayerwiseGPUConnector(GPUConnectorInterface):
         for start, end in zip(starts, ends, strict=False):
             gap_mask[start - buf_offset : end - buf_offset] = False
 
-        self.current_gap_positions = torch.where(gap_mask)[0]
+        gap_positions = torch.where(gap_mask)[0]
 
         if self.cache_positions:
             new_positions_full = torch.arange(
@@ -483,8 +480,8 @@ class VLLMBufferLayerwiseGPUConnector(GPUConnectorInterface):
                         )
 
                     # gap zeroing after RoPE
-                    if self.current_gap_positions.numel():
-                        compute_gpu_buffer_obj.tensor[:, self.current_gap_positions] = 0.0
+                    if gap_positions.numel():
+                        compute_gpu_buffer_obj.tensor[:, gap_positions] = 0.0
 
                     self.buffer_mapping[layer_id - 1] = compute_gpu_buffer_obj
 

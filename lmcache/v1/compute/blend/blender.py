@@ -59,18 +59,13 @@ class LMCBlender:
         )
         self.document_reuse_mask: Optional[torch.Tensor] = None
 
-    @torch.inference_mode()
-    def blend_document(
+    def _load_document(
         self,
-        tokens: torch.Tensor,
-        document: DocumentSpan,
+        document_tokens: torch.Tensor,
         store: DocumentKVStore,
+        key: str,
         request_id: str,
-        **kwargs,
-    ) -> None:
-        """Build or load raw KV, then materialize the adapted request prefix."""
-        document_tokens = tokens[document.start : document.end]
-        key = store.key(document.document_id, document_tokens.tolist())
+    ) -> list[torch.Tensor]:
         started = time.perf_counter()
         layers = store.load(key, len(document_tokens))
         read_seconds = time.perf_counter() - started
@@ -93,33 +88,69 @@ class LMCBlender:
             write_seconds = time.perf_counter() - started
             layers = captured
 
-        started = time.perf_counter()
+        logger.info(
+            "DocCache req=%s key=%s hit=%s read_ms=%.2f prefill_ms=%.2f write_ms=%.2f",
+            request_id,
+            key,
+            hit,
+            read_seconds * 1000,
+            prefill_seconds * 1000,
+            write_seconds * 1000,
+        )
+        return layers
+
+    @torch.inference_mode()
+    def blend_documents(
+        self,
+        tokens: torch.Tensor,
+        documents: tuple[DocumentSpan, ...],
+        store: DocumentKVStore,
+        request_id: str,
+        **kwargs,
+    ) -> None:
+        """Load independent KV and adapt all spans in one request prefix."""
         prefix_length = len(tokens) - 1
-        start, end = document.start, min(document.end, prefix_length)
+        by_key: dict[str, list[torch.Tensor]] = {}
+        starts, ends, sources = [], [], []
+        for document in documents:
+            document_tokens = tokens[document.start : document.end]
+            key = store.key(document.document_id, document_tokens.tolist())
+            if key not in by_key:
+                by_key[key] = self._load_document(document_tokens, store, key, request_id)
+            end = min(document.end, prefix_length)
+            if document.start < end:
+                starts.append(document.start)
+                ends.append(end)
+                sources.append((by_key[key], torch.arange(end - document.start)))
+
+        started = time.perf_counter()
         mask = torch.zeros(
             prefix_length, dtype=torch.bool, device=kwargs["slot_mapping"].device
         )
-        mask[start:end] = True
-        positions = torch.arange(end - start)
+        for start, end in zip(starts, ends, strict=True):
+            mask[start:end] = True
         consumer = self.gpu_connector.batched_to_gpu(
-            [start], [end], blend_token_range=(0, prefix_length), **kwargs
+            starts, ends, blend_token_range=(0, prefix_length), **kwargs
         )
         executor = self.layerwise_model.compute_layer(tokens[:prefix_length])
         self.document_reuse_mask = mask
         try:
             next(consumer)
-            for layer in layers:
-                tensor = layer[:, : end - start].contiguous()
-                metadata = MemoryObjMetadata(
-                    shape=tensor.shape,
-                    dtype=tensor.dtype,
-                    address=0,
-                    phy_size=tensor.nbytes,
-                    ref_count=1,
-                    fmt=MemoryFormat.KV_2TD,
-                )
-                metadata.old_positions = positions
-                consumer.send([TensorMemoryObj(tensor.flatten(), metadata)])
+            for layer_id in range(self.num_layers):
+                memory_objects = []
+                for layers, positions in sources:
+                    tensor = layers[layer_id][:, : positions.numel()].contiguous()
+                    metadata = MemoryObjMetadata(
+                        shape=tensor.shape,
+                        dtype=tensor.dtype,
+                        address=0,
+                        phy_size=tensor.nbytes,
+                        ref_count=1,
+                        fmt=MemoryFormat.KV_2TD,
+                    )
+                    metadata.old_positions = positions
+                    memory_objects.append(TensorMemoryObj(tensor.flatten(), metadata))
+                consumer.send(memory_objects)
                 next(executor)
             next(consumer)
             recomputed = self.metadata.imp_indices.numel()
@@ -127,18 +158,16 @@ class LMCBlender:
             try:
                 consumer.close()
             finally:
-                executor.close()
-                self.metadata.clean()
-                self.document_reuse_mask = None
+                try:
+                    executor.close()
+                finally:
+                    self.metadata.clean()
+                    self.document_reuse_mask = None
         logger.info(
-            "DocCache req=%s key=%s hit=%s read_ms=%.2f prefill_ms=%.2f "
-            "write_ms=%.2f blend_ms=%.2f selected_tokens=%d",
+            "DocCache req=%s spans=%d unique_docs=%d blend_ms=%.2f selected_tokens=%d",
             request_id,
-            key,
-            hit,
-            read_seconds * 1000,
-            prefill_seconds * 1000,
-            write_seconds * 1000,
+            len(documents),
+            len(by_key),
             (time.perf_counter() - started) * 1000,
             recomputed,
         )
@@ -229,9 +258,11 @@ class LMCBlender:
             return q, old_k, old_v, residual, attn_output, attn_metadata
         else:
             if self.document_reuse_mask is not None:
-                required = ~self.document_reuse_mask
-                old_k[required] = k[required]
-                old_v[required] = v[required]
+                # This layer already projected every token. Keep its native
+                # values in the request buffer, including the keys whose RoPE
+                # relocation would otherwise add round-off.
+                old_k.copy_(k)
+                old_v.copy_(v)
             return q, k, v, residual, attn_output, attn_metadata
 
     # NOTE(Jiayi): Exposing this `blend_layer` interface as we might

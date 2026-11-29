@@ -110,5 +110,47 @@ LMCACHE_TEST_DOCUMENT_MODEL=/models/llama python -m pytest --noconftest -s tests
 ```
 
 CUDA 测试覆盖同文档跨 Prompt 位置、首次写入与随后命中、原始文件保留，
-并在全量重算下对比普通 Prefill 的贪心首 token。后续阶段覆盖多文档、
-跨进程同时构建、请求引用、LRU，以及默认重算比例下的质量和性能。
+并在全量重算下对比普通 Prefill 的贪心首 token。
+
+## Phase 2 多文档入口
+
+将请求参数中的 `lmcache_document` 换为 `lmcache_documents`，提供所有
+文档在最终 Prompt 中的半开 token 区间。例如下面的两个区间之间可包含
+任意非文档文本。
+
+```python
+extra_args = {
+    "kv_transfer_params": {
+        "lmcache_documents": [
+            {"document_id": "B", "start": 30, "end": 48},
+            {"document_id": "A", "start": 6, "end": 22},
+        ]
+    }
+}
+```
+
+区间列表允许乱序，调度端按 Prompt 位置排序并拒绝空列表、越界及重叠。
+两种参数形式择一使用。文档需要共同覆盖至少一个最终 token 之前的位置。
+最终 token 仍由 vLLM 的正常推理路径计算。
+
+worker 按每个区间的完整 token 序列及文档 ID 计算缓存键。相同键在一次请求内
+只读取或构建一次，所有出现位置各自加载。不同文档可同时命中和缺失。各层 GPU
+缓冲区覆盖整个 Prompt 前缀，各段 K 从文档内位置重定位到该段的 Prompt 位置。
+CacheBlend 使用整条前缀，重算非文档 token，并从所有文档 token 合计选取待重算
+位置。首层已完整计算，直接保留当前请求的 K/V。稀疏注意力以各 query 的
+原始位置做因果屏蔽。全部位置参与重算时使用原生的全长 FlashAttention。
+融合后的 KV 写入请求的 GPU 缓冲区。文档原始文件沿用 Phase 1 的键和格式。
+
+每个唯一文档记录一条 `hit`、`read_ms`、`prefill_ms` 和 `write_ms`
+日志。请求融合另记 `spans`、`unique_docs`、`blend_ms` 和
+`selected_tokens`。CUDA 用例 `test_multiple_documents` 记录请求端到端耗时、
+完整 Prompt Prefill 对照和完整贪心输出，并注入异常和取消以检查加载器状态和
+GPU 缓冲区释放。跨请求并发构建、请求引用和 LRU 属于后续阶段。
+
+RTX 4090、vLLM 0.10.0 和 Mistral-7B-Instruct-v0.2 环境中，21 项
+CPU 测试和 2 项 CUDA 测试通过。100% 重算时，8 个多文档场景的完整
+贪心输出均与完整 Prefill 一致。15% 重算时，对同一条三文档 Prompt，
+全冷、部分命中和全命中的输出相同，但在这个跨文档问题上把 Kyoto
+答成了 Paris。按全冷、部分命中、全命中的顺序，单次端到端耗时为
+327.16、296.65、260.21 ms，三个请求均选择 68 个 token 重算。
+这些结果来自短样例，仍需用长文档和成组问答评估重算比例。
