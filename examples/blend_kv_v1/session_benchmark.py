@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import random
+import shutil
 from statistics import mean, median, quantiles
 import subprocess
 from tempfile import TemporaryDirectory
@@ -216,7 +217,7 @@ def profile_kv_copies(enabled, kv_width):
     )
 
 
-def run_sessions(engine, inputs, concurrency, strategy, max_tokens, scope):
+def run_sessions(engine, inputs, concurrency, strategy, max_tokens, scope, session_quota=0):
     from vllm import SamplingParams
     from vllm.sampling_params import RequestOutputKind
 
@@ -229,9 +230,12 @@ def run_sessions(engine, inputs, concurrency, strategy, max_tokens, scope):
     max_active = 0
     cross_session = 0
     prior_sessions = defaultdict(set)
+    submissions = Counter()
 
     def send(session):
         nonlocal cross_session, max_active
+        if session_quota and submissions[session] >= session_quota:
+            return
         item = next(pending, None)
         if item is None:
             return
@@ -245,6 +249,7 @@ def run_sessions(engine, inputs, concurrency, strategy, max_tokens, scope):
             cross_session += any(other != session for other in prior_sessions[key])
             prior_sessions[key].add(session)
         active[request_id] = row
+        submissions[session] += 1
         max_active = max(max_active, len(active))
         extra = None
         if strategy == "doccache":
@@ -292,6 +297,8 @@ def run_sessions(engine, inputs, concurrency, strategy, max_tokens, scope):
     elapsed = perf_counter() - started
     assert len(complete) == len(inputs)
     assert max_active == min(concurrency, len(inputs))
+    if session_quota:
+        assert list(submissions.values()) == [session_quota] * concurrency
     for row in complete:
         row["ttft_ms"] = 1000 * (row["first"] - row["submit"]) if row["first"] else None
         row["e2e_ms"] = 1000 * (row["end"] - row["submit"])
@@ -359,6 +366,11 @@ def benchmark(args):
         engine = llm.llm_engine
         connector = get_kv_transfer_group()._lmcache_engine if args.strategy != "full" else None
         store = connector.document_kv_store if args.strategy == "doccache" else None
+        bytes_per_token = (
+            store.num_layers * 2 * store.kv_heads * store.head_size
+            * torch.empty((), dtype=store.dtype).element_size()
+            if store else 0
+        )
         log = CacheLog()
         cache_logger = logging.getLogger("lmcache.v1.compute.blend.blender")
         cache_logger.handlers.clear()
@@ -381,6 +393,15 @@ def benchmark(args):
                 count = args.requests_per_session * concurrency if args.requests_per_session else args.requests
                 layout = trace(count, rate, distribution, args.seed + repeat)
                 workload = list(encode_requests(llm.get_tokenizer(), layout, args.doc_tokens))
+                size = sum(len(item) for item in layout)
+                unique = len({doc for item in layout for doc in item})
+                if store:
+                    cache_bytes = unique * args.doc_tokens * bytes_per_token
+                    if cache_bytes * 1.05 > shutil.disk_usage(args.ssd).free:
+                        raise ValueError(
+                            f"Trial requires at least {cache_bytes / 2**30:.2f} GiB "
+                            "before file overhead, which exceeds the available SSD budget"
+                        )
                 trace_path = args.output / f"trace-{distribution}-{rate}-{repeat}-{count}.json"
                 if not trace_path.exists():
                     trace_path.write_text(json.dumps(workload), encoding="utf8")
@@ -405,11 +426,10 @@ def benchmark(args):
                                           store.kv_heads * store.head_size if store else 0) as h2d,
                     ):
                         rows, row_stats = run_sessions(
-                            engine, workload, concurrency, args.strategy, args.max_new_tokens, scope
+                            engine, workload, concurrency, args.strategy, args.max_new_tokens,
+                            scope, args.requests_per_session,
                         )
                     cpu_after = counters(args.device)
-                    size = sum(len(item) for item in layout)
-                    unique = len({doc for item in layout for doc in item})
                     hits, builds = 0, Counter()
                     first_wave_builds = Counter()
                     state_stats = {
@@ -449,9 +469,9 @@ def benchmark(args):
                         duplicate_prefills=sum(n - 1 for n in builds.values()) if store else None,
                         first_wave_repeated_docs=len(first_wave) - len(set(first_wave)),
                         first_wave_duplicate_prefills=sum(n - 1 for n in first_wave_builds.values()) if store else None,
-                        logical_kv_read_bytes=hits * args.doc_tokens * 131072 if store else None,
-                        logical_kv_write_bytes=sum(builds.values()) * args.doc_tokens * 131072 if store else None,
-                        logical_kv_h2d_bytes=size * args.doc_tokens * 131072 if store else None,
+                        logical_kv_read_bytes=hits * args.doc_tokens * bytes_per_token if store else None,
+                        logical_kv_write_bytes=sum(builds.values()) * args.doc_tokens * bytes_per_token if store else None,
+                        logical_kv_h2d_bytes=size * args.doc_tokens * bytes_per_token if store else None,
                         input_prompt_tokens_per_s=sum(row["prompt_tokens"] for row in rows) / elapsed,
                         native_prefill_tokens_per_s=(
                             sum(row["prompt_tokens"] - n for row, n in zip(rows, prefix_counts, strict=True)) / elapsed
