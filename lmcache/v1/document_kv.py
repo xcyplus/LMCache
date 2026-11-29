@@ -2,6 +2,7 @@
 """Document identity and persistent KV from an independent prefill."""
 
 from collections.abc import Mapping
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
@@ -16,6 +17,7 @@ DOCUMENT_KV_DIR_ENV = "LMCACHE_DOCUMENT_KV_DIR"
 DOCUMENT_KV_VERSION_ENV = "LMCACHE_DOCUMENT_KV_MODEL_VERSION"
 DOCUMENT_KV_PARAMS = "lmcache_document"
 DOCUMENTS_KV_PARAMS = "lmcache_documents"
+DOCUMENT_KV_HASH_WORKERS_ENV = "LMCACHE_DOCUMENT_KV_HASH_WORKERS"
 
 
 @dataclass(frozen=True)
@@ -86,6 +88,9 @@ class DocumentKVStore:
         self.kv_heads = kv_heads
         self.head_size = head_size
         self.dtype = dtype
+        self.hash_workers = int(os.environ.get(DOCUMENT_KV_HASH_WORKERS_ENV, "1"))
+        if not 1 <= self.hash_workers <= 4:
+            raise ValueError(f"{DOCUMENT_KV_HASH_WORKERS_ENV} must be in [1, 4]")
 
     def key(self, document_id: str, token_ids: list[int]) -> str:
         identity = (
@@ -100,11 +105,13 @@ class DocumentKVStore:
         )
         return sha256(json.dumps(identity, separators=(",", ":")).encode()).hexdigest()
 
-    def _checksum(self, layers: object, num_tokens: int) -> str:
+    def _checksum(
+        self, layers: object, num_tokens: int, *, per_layer: bool = False
+    ) -> str | list[str]:
         shape = (2, num_tokens, self.kv_heads * self.head_size)
         if not isinstance(layers, list) or len(layers) != self.num_layers:
             raise ValueError("Invalid document KV layer count")
-        digest = sha256()
+        buffers = []
         for tensor in layers:
             if (
                 not isinstance(tensor, torch.Tensor)
@@ -115,7 +122,15 @@ class DocumentKVStore:
             ):
                 raise ValueError("Invalid document KV tensor layout")
             raw_bytes = tensor.detach().view(torch.uint8).numpy()
-            digest.update(memoryview(raw_bytes).cast("B"))
+            buffers.append(memoryview(raw_bytes).cast("B"))
+        if per_layer:
+            if self.hash_workers == 1:
+                return [sha256(buffer).hexdigest() for buffer in buffers]
+            with ThreadPoolExecutor(max_workers=self.hash_workers) as pool:
+                return [digest.hexdigest() for digest in pool.map(sha256, buffers)]
+        digest = sha256()
+        for buffer in buffers:
+            digest.update(buffer)
         return digest.hexdigest()
 
     def load(self, key: str, num_tokens: int) -> list[torch.Tensor] | None:
@@ -131,7 +146,9 @@ class DocumentKVStore:
         ):
             raise ValueError(f"Invalid document KV metadata in {path}")
         layers = payload.get("layers")
-        if self._checksum(layers, num_tokens) != payload.get("checksum"):
+        checksum = payload.get("checksum")
+        actual = self._checksum(layers, num_tokens, per_layer=isinstance(checksum, list))
+        if actual != checksum:
             raise ValueError(f"Document KV checksum mismatch in {path}")
         return layers
 
@@ -140,7 +157,7 @@ class DocumentKVStore:
             "key": key,
             "num_tokens": num_tokens,
             "layers": layers,
-            "checksum": self._checksum(layers, num_tokens),
+            "checksum": self._checksum(layers, num_tokens, per_layer=self.hash_workers > 1),
         }
         path = self.directory / f"{key}.pt"
         tmp = NamedTemporaryFile(dir=self.directory, suffix=".tmp", delete=False)

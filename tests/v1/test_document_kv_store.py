@@ -73,6 +73,23 @@ def test_corrupt_document_is_not_a_miss(store, layers, tmp_path):
         store.load(key, 2)
 
 
+def test_parallel_checksum_validates_every_layer(store, layers, tmp_path):
+    store.hash_workers = 2
+    key = store.key("parallel", [10, 11])
+    store.save(key, 2, layers)
+    assert len(store.load(key, 2)) == len(layers)
+    # A worker using the legacy configuration can still read the new file.
+    store.hash_workers = 1
+    assert len(store.load(key, 2)) == len(layers)
+    path = tmp_path / f"{key}.pt"
+    payload = torch.load(path, weights_only=True)
+    assert len(payload["checksum"]) == 2
+    payload["layers"][1].zero_()
+    torch.save(payload, path)
+    with pytest.raises(ValueError, match="checksum mismatch"):
+        store.load(key, 2)
+
+
 def test_document_span():
     assert DocumentSpan.from_metadata(
         {"document_id": "A", "start": 2, "end": 5}, 5
