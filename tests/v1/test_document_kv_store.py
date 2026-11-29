@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import os
+from threading import Barrier
 
 import pytest
 import torch
@@ -88,6 +89,23 @@ def test_parallel_checksum_validates_every_layer(store, layers, tmp_path):
     torch.save(payload, path)
     with pytest.raises(ValueError, match="checksum mismatch"):
         store.load(key, 2)
+
+
+def test_parallel_document_reads_overlap_and_propagate_errors(store, monkeypatch):
+    store.load_workers = 2
+    barrier = Barrier(2, timeout=5)
+
+    def load(key, num_tokens):
+        barrier.wait()
+        if key == "broken":
+            raise OSError("injected disk failure")
+        return None
+
+    monkeypatch.setattr(store, "load", load)
+    with store.parallel_loads({"miss": 2, "broken": 2}) as reads:
+        assert reads["miss"].result()[0] is None
+        with pytest.raises(OSError, match="injected"):
+            reads["broken"].result()
 
 
 def test_document_span():

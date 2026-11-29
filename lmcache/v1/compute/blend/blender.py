@@ -11,7 +11,7 @@ import torch
 from lmcache.logging import init_logger
 from lmcache.v1.compute.blend.metadata import LMCBlendCommonMetadata, LMCBlendMetadata
 from lmcache.v1.compute.models.utils import infer_model_from_vllm
-from lmcache.v1.document_kv import DocumentKVStore, DocumentSpan
+from lmcache.v1.document_kv import DocumentKVStore, DocumentSpan, TimedDocumentLoad
 from lmcache.v1.memory_management import (
     MemoryFormat,
     MemoryObjMetadata,
@@ -65,10 +65,11 @@ class LMCBlender:
         store: DocumentKVStore,
         key: str,
         request_id: str,
+        loaded: TimedDocumentLoad | None = None,
     ) -> list[torch.Tensor]:
-        started = time.perf_counter()
-        layers = store.load(key, len(document_tokens))
-        read_seconds = time.perf_counter() - started
+        if loaded is None:
+            loaded = store.timed_load(key, len(document_tokens))
+        layers, read_seconds = loaded
         hit = layers is not None
         prefill_seconds = write_seconds = 0.0
         if layers is None:
@@ -99,6 +100,20 @@ class LMCBlender:
         )
         return layers
 
+    def _prepare_documents(
+        self, inputs: dict[str, torch.Tensor], store: DocumentKVStore, request_id: str
+    ) -> dict[str, list[torch.Tensor]]:
+        if store.load_workers == 1 or len(inputs) == 1:
+            return {
+                key: self._load_document(tokens, store, key, request_id)
+                for key, tokens in inputs.items()
+            }
+        with store.parallel_loads({key: len(tokens) for key, tokens in inputs.items()}) as loads:
+            return {
+                key: self._load_document(tokens, store, key, request_id, loads[key].result())
+                for key, tokens in inputs.items()
+            }
+
     @torch.inference_mode()
     def blend_documents(
         self,
@@ -110,13 +125,16 @@ class LMCBlender:
     ) -> None:
         """Load independent KV and adapt all spans in one request prefix."""
         prefix_length = len(tokens) - 1
-        by_key: dict[str, list[torch.Tensor]] = {}
-        starts, ends, sources = [], [], []
+        inputs: dict[str, torch.Tensor] = {}
+        keys = []
         for document in documents:
             document_tokens = tokens[document.start : document.end]
             key = store.key(document.document_id, document_tokens.tolist())
-            if key not in by_key:
-                by_key[key] = self._load_document(document_tokens, store, key, request_id)
+            inputs.setdefault(key, document_tokens)
+            keys.append(key)
+        by_key = self._prepare_documents(inputs, store, request_id)
+        starts, ends, sources = [], [], []
+        for document, key in zip(documents, keys, strict=True):
             end = min(document.end, prefix_length)
             if document.start < end:
                 starts.append(document.start)

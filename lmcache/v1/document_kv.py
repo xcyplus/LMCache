@@ -1,12 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 """Document identity and persistent KV from an independent prefill."""
 
-from collections.abc import Mapping
-from concurrent.futures import ThreadPoolExecutor
+from collections.abc import Iterator, Mapping
+from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
 from tempfile import NamedTemporaryFile
+from time import perf_counter
 import json
 import os
 
@@ -18,6 +20,8 @@ DOCUMENT_KV_VERSION_ENV = "LMCACHE_DOCUMENT_KV_MODEL_VERSION"
 DOCUMENT_KV_PARAMS = "lmcache_document"
 DOCUMENTS_KV_PARAMS = "lmcache_documents"
 DOCUMENT_KV_HASH_WORKERS_ENV = "LMCACHE_DOCUMENT_KV_HASH_WORKERS"
+DOCUMENT_KV_LOAD_WORKERS_ENV = "LMCACHE_DOCUMENT_KV_LOAD_WORKERS"
+TimedDocumentLoad = tuple[list[torch.Tensor] | None, float]
 
 
 @dataclass(frozen=True)
@@ -91,6 +95,9 @@ class DocumentKVStore:
         self.hash_workers = int(os.environ.get(DOCUMENT_KV_HASH_WORKERS_ENV, "1"))
         if not 1 <= self.hash_workers <= 4:
             raise ValueError(f"{DOCUMENT_KV_HASH_WORKERS_ENV} must be in [1, 4]")
+        self.load_workers = int(os.environ.get(DOCUMENT_KV_LOAD_WORKERS_ENV, "1"))
+        if not 1 <= self.load_workers <= 4:
+            raise ValueError(f"{DOCUMENT_KV_LOAD_WORKERS_ENV} must be in [1, 4]")
 
     def key(self, document_id: str, token_ids: list[int]) -> str:
         identity = (
@@ -151,6 +158,28 @@ class DocumentKVStore:
         if actual != checksum:
             raise ValueError(f"Document KV checksum mismatch in {path}")
         return layers
+
+    def timed_load(self, key: str, num_tokens: int) -> TimedDocumentLoad:
+        started = perf_counter()
+        layers = self.load(key, num_tokens)
+        return layers, perf_counter() - started
+
+    @contextmanager
+    def parallel_loads(
+        self, sizes: Mapping[str, int]
+    ) -> Iterator[dict[str, Future[TimedDocumentLoad]]]:
+        """Bound concurrent mmap validation and join running reads on exit."""
+        if not sizes:
+            yield {}
+            return
+        pool = ThreadPoolExecutor(max_workers=min(self.load_workers, len(sizes)))
+        try:
+            yield {
+                key: pool.submit(self.timed_load, key, count)
+                for key, count in sizes.items()
+            }
+        finally:
+            pool.shutdown(wait=True, cancel_futures=True)
 
     def save(self, key: str, num_tokens: int, layers: list[torch.Tensor]) -> None:
         payload = {
