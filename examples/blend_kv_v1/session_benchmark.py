@@ -412,10 +412,14 @@ def benchmark(args):
                         connector.lmcache_engine.clear()
                     prewarm_stats, prewarm = None, []
                     if state == "warm" and args.strategy != "full":
-                        prewarm = workload[: min(4, len(workload) // 4)]
+                        prewarm = workload if args.prewarm_all else workload[: min(4, len(workload) // 4)]
                         _, prewarm_stats = run_sessions(
                             engine, prewarm, 1, args.strategy, args.max_new_tokens, scope + "-warm"
                         )
+                        if store and args.evict_prewarmed_pages:
+                            for path in store.directory.glob("*.pt"):
+                                with path.open("rb") as file:
+                                    os.posix_fadvise(file.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
                     log.documents.clear()
                     log.blends.clear()
                     torch.cuda.reset_peak_memory_stats()
@@ -436,6 +440,7 @@ def benchmark(args):
                         "distribution": distribution, "repeat_target": rate,
                         "cache_state": state, "sessions": concurrency, "repeat": repeat,
                         "strategy": args.strategy, "ratio": args.ratio, "requests": len(rows),
+                        "eviction_requested": bool(args.evict_prewarmed_pages and prewarm and store),
                         "doc_tokens": args.doc_tokens, "unique_documents": unique,
                         "realized_repeat_rate": (size - unique) / size,
                     }
@@ -525,4 +530,6 @@ if __name__ == "__main__":
     parser.add_argument("--core-matrix", action="store_true")
     parser.add_argument("--skip-uniform-50", action="store_true")
     parser.add_argument("--profile-h2d", action="store_true")
+    parser.add_argument("--prewarm-all", action="store_true")
+    parser.add_argument("--evict-prewarmed-pages", action="store_true")
     benchmark(parser.parse_args())
