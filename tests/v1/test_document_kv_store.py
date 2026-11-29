@@ -36,8 +36,10 @@ def test_document_identity(store, tmp_path):
 
 def test_reopen_document(store, layers, tmp_path):
     key = store.key("A", [10, 11])
+    assert not store.has_file(key)
     assert store.load(key, 2) is None
     store.save(key, 2, layers)
+    assert store.has_file(key)
     reopened = DocumentKVStore(str(tmp_path), "model@v1", 2, 2, 3, torch.bfloat16)
     for actual, expected in zip(reopened.load(key, 2), layers, strict=True):
         torch.testing.assert_close(actual, expected)

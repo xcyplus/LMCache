@@ -108,11 +108,23 @@ class LMCBlender:
                 key: self._load_document(tokens, store, key, request_id)
                 for key, tokens in inputs.items()
             }
-        with store.parallel_loads({key: len(tokens) for key, tokens in inputs.items()}) as loads:
-            return {
-                key: self._load_document(tokens, store, key, request_id, loads[key].result())
+        sizes = {key: len(tokens) for key, tokens in inputs.items()}
+        if store.overlap_prefill:
+            sizes = {key: size for key, size in sizes.items() if store.has_file(key)}
+        with store.parallel_loads(sizes) as loads:
+            # Keep GPU work on the model stream. Only disk reads and validation
+            # run on background threads, so independent prefills can overlap them.
+            prepared = {
+                key: self._load_document(tokens, store, key, request_id)
                 for key, tokens in inputs.items()
+                if key not in loads
             }
+            resolved = {key: future.result() for key, future in loads.items()}
+            prepared.update(
+                (key, self._load_document(inputs[key], store, key, request_id, loaded))
+                for key, loaded in resolved.items()
+            )
+            return prepared
 
     @torch.inference_mode()
     def blend_documents(

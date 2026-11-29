@@ -21,6 +21,7 @@ DOCUMENT_KV_PARAMS = "lmcache_document"
 DOCUMENTS_KV_PARAMS = "lmcache_documents"
 DOCUMENT_KV_HASH_WORKERS_ENV = "LMCACHE_DOCUMENT_KV_HASH_WORKERS"
 DOCUMENT_KV_LOAD_WORKERS_ENV = "LMCACHE_DOCUMENT_KV_LOAD_WORKERS"
+DOCUMENT_KV_OVERLAP_PREFILL_ENV = "LMCACHE_DOCUMENT_KV_OVERLAP_PREFILL"
 TimedDocumentLoad = tuple[list[torch.Tensor] | None, float]
 
 
@@ -98,6 +99,14 @@ class DocumentKVStore:
         self.load_workers = int(os.environ.get(DOCUMENT_KV_LOAD_WORKERS_ENV, "1"))
         if not 1 <= self.load_workers <= 4:
             raise ValueError(f"{DOCUMENT_KV_LOAD_WORKERS_ENV} must be in [1, 4]")
+        self.overlap_prefill = os.environ.get(DOCUMENT_KV_OVERLAP_PREFILL_ENV) == "1"
+
+    def has_file(self, key: str) -> bool:
+        try:
+            (self.directory / f"{key}.pt").stat()
+        except FileNotFoundError:
+            return False
+        return True
 
     def key(self, document_id: str, token_ids: list[int]) -> str:
         identity = (
