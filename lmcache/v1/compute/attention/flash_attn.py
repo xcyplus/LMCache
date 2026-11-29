@@ -27,7 +27,9 @@ class LMCFlashAttnBackend(AttentionInterface):
     ):
         self.vllm_attn = vllm_attn
         self.vllm_attn_impl: FlashAttentionImpl = vllm_attn.impl
-        self.use_flex_attention = os.environ.get("LMCACHE_DOCUMENT_KV_FLEX_ATTENTION") == "1"
+        self.use_flex_attention = (
+            os.environ.get("LMCACHE_DOCUMENT_KV_FLEX_ATTENTION") == "1"
+        )
         self.selected_query_batch_size = int(
             os.environ.get("LMCACHE_DOCUMENT_KV_QUERY_BATCH_SIZE", "2048")
         )
@@ -130,8 +132,14 @@ class LMCFlashAttnBackend(AttentionInterface):
             from lmcache.v1.compute.attention.flex_attn import forward_selected_flex
 
             return forward_selected_flex(
-                query, key, value, output, positions, attn_metadata,
-                self.vllm_attn_impl.scale, left_window,
+                query,
+                key,
+                value,
+                output,
+                positions,
+                attn_metadata,
+                self.vllm_attn_impl.scale,
+                left_window,
             )
         key_positions = torch.arange(key.size(0), device=query.device)
         key = key.transpose(0, 1).unsqueeze(0)

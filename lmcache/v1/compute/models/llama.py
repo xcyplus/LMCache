@@ -134,7 +134,8 @@ class LMCLlamaModel(nn.Module):
                 and q.size(0) != k.size(0)
             ):
                 attn_output = attention.forward_selected(
-                    q, k, v, attn_output, self.blender.metadata.imp_indices, attn_metadata
+                    q, k, v, attn_output, self.blender.metadata.imp_indices,
+                    attn_metadata,
                 )
             else:
                 attn_output = attention.forward_contiguous(
