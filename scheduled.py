@@ -13,7 +13,8 @@ from lmcache.v1.compute.attention.metadata import LMCFlashAttnMetadata
 from lmcache.v1.compute.attention import flex_attn
 from lmcache.v1 import gpu_connector
 
-VARIANTS = ('baseline', 'no_commit', 'reuse', 'score16', 'score8', 'early16', 'early8')
+VARIANTS = ('baseline', 'no_commit', 'reuse', 'score16', 'score8', 'early16', 'early8',
+            'packed', 'packed_async', 'pinned_cache')
 
 
 def eager_block_mask(*args, **kwargs):
@@ -41,6 +42,8 @@ class ScheduledForward:
         self.variant = 'baseline'
         self.profile = False
         self.audit = False
+        from packed_connector import PackedLoading
+        self.packed = PackedLoading(self)
 
     def configure(self, mode, layers=()):
         self.mode = mode
@@ -58,6 +61,15 @@ class ScheduledForward:
         self.memory = {}
         self.audit_layers = {}
         self.h2d_bytes = 0
+        self.packed_h2d_bytes = 0
+        self.pinned_bytes = 0
+
+    def profile_clock(self):
+        return perf_counter() if self.profile else None
+
+    def record_host(self, label, when):
+        if when is not None:
+            self.snapshots.append((self.stage, label, 1000*(perf_counter()-when)))
 
     def timed(self, name, call, *args, **kwargs):
         if not self.profile:
@@ -124,7 +136,10 @@ class ScheduledForward:
                                                  lambda *a: self.timed('rope_relocate', rotary, *a)))
             self.stage = 'score'
             before = perf_counter()
-            with patch.object(connector, 'get_kv', capture if retain else get_kv):
+            with ExitStack() as score_stack:
+                score_stack.enter_context(patch.object(connector, 'get_kv', capture if retain else get_kv))
+                if self.variant.startswith('packed') or self.variant == 'pinned_cache':
+                    score_stack.enter_context(patch.object(connector, 'batched_to_gpu', self.packed.load))
                 self.original_blend(tokens, documents, store, request_id, **kwargs)
             self.elapsed.append(1000 * (perf_counter() - before))
             self.memory['pass1_end'] = torch.cuda.memory_allocated()
