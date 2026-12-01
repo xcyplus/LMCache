@@ -43,7 +43,8 @@ class VersionStore:
             CREATE TABLE IF NOT EXISTS versions (
                 doc TEXT, version TEXT, tokens TEXT, state TEXT, last_access INTEGER,
                 parent_version TEXT, PRIMARY KEY(doc, version));
-            CREATE TABLE IF NOT EXISTS extents (id TEXT PRIMARY KEY, bytes INTEGER, prefix_hash TEXT);
+            CREATE TABLE IF NOT EXISTS extents (
+                id TEXT PRIMARY KEY, bytes INTEGER, prefix_hash TEXT, payload_hash TEXT);
             CREATE TABLE IF NOT EXISTS path (
                 doc TEXT, version TEXT, ordinal INTEGER, extent TEXT, PRIMARY KEY(doc, version, ordinal));
         ''')
@@ -146,6 +147,13 @@ class VersionStore:
             return self.db.execute(
                 'SELECT coalesce(sum(e.bytes),0) FROM path JOIN extents e ON e.id=path.extent'
             ).fetchone()[0]
+
+    def digests(self, paths):
+        """Read the digests for paths held by an active lease or build."""
+        with self.lock:
+            return tuple(self.db.execute(
+                'SELECT payload_hash FROM extents WHERE id=?',(path.stem.removeprefix('extent_'),)
+            ).fetchone()[0] for path in paths)
 
     def acquire(self, doc, version, *, tokens=None):
         return self._acquire((doc,version), tuple(tokens) if tokens is not None else None)
@@ -256,7 +264,7 @@ class VersionStore:
                 extent = uuid4().hex
                 f = self._file(extent)
                 tmp = f.with_suffix('.tmp')
-                new_files.append((extent,f,tmp,len(payload),rolling.hex()))
+                new_files.append((extent,f,tmp,len(payload),rolling.hex(),sha256(payload).hexdigest()))
                 with tmp.open('xb') as file:
                     file.write(payload)
                     file.flush()
@@ -271,13 +279,14 @@ class VersionStore:
             with self.lock:
                 with self.db:
                     assert self.active.get(plan.key) is plan
-                    self.db.executemany('INSERT INTO extents VALUES (?,?,?)',[(e,size,h) for e,_,_,size,h in new_files])
-                    chain = (*plan.extents,*(e for e,_,_,_,_ in new_files))
+                    self.db.executemany('INSERT INTO extents VALUES (?,?,?,?)',
+                                        [(e,size,identity,digest) for e,_,_,size,identity,digest in new_files])
+                    chain = (*plan.extents,*(item[0] for item in new_files))
                     self.db.executemany('INSERT INTO path VALUES (?,?,?,?)',[(*plan.key,i,e) for i,e in enumerate(chain)])
                     self.db.execute("UPDATE versions SET state='READY',last_access=? WHERE doc=? AND version=?",(time_ns(),*plan.key))
                 self._finish(plan)
         except BaseException:
-            for _,f,tmp,_,_ in new_files:
+            for _,f,tmp,_,_,_ in new_files:
                 f.unlink(missing_ok=True)
                 tmp.unlink(missing_ok=True)
             self.fail(plan)

@@ -2,3 +2,4 @@ __pycache__/
 *.tar.gz
 raw/
 static-*/
+probe-static-kv/
