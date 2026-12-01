@@ -1,0 +1,28 @@
+2026-12-02T01:07:50+08:00
+autodl-container-31bd46afee-9ef9a475
+99eb7d155eee082419fc5adcf8ec9ec91aa48684
+Wed Dec  2 01:07:50 2026       
++-----------------------------------------------------------------------------------------+
+| NVIDIA-SMI 570.124.04             Driver Version: 570.124.04     CUDA Version: 12.8     |
+|-----------------------------------------+------------------------+----------------------+
+| GPU  Name                 Persistence-M | Bus-Id          Disp.A | Volatile Uncorr. ECC |
+| Fan  Temp   Perf          Pwr:Usage/Cap |           Memory-Usage | GPU-Util  Compute M. |
+|                                         |                        |               MIG M. |
+|=========================================+========================+======================|
+|   0  NVIDIA vGPU-48GB               On  |   00000000:5A:00.0 Off |                  Off |
+| 30%   28C    P8             29W /  450W |       1MiB /  49140MiB |      0%      Default |
+|                                         |                        |                  N/A |
++-----------------------------------------+------------------------+----------------------+
+                                                                                         
++-----------------------------------------------------------------------------------------+
+| Processes:                                                                              |
+|  GPU   GI   CI              PID   Type   Process name                        GPU Memory |
+|        ID   ID                                                               Usage      |
+|=========================================================================================|
+|  No running processes found                                                             |
++-----------------------------------------------------------------------------------------+
+Filesystem      Size  Used Avail Use% Mounted on
+/dev/md0        195G   48G  148G  25% /root/autodl-tmp
+TARGET           SOURCE                                                                       FSTYPE OPTIONS
+/root/autodl-tmp /dev/md0[/docker/volumes/autodl-container-31bd46afee-9ef9a475-storage/_data] xfs    rw,relatime,attr2,inode64,logbufs=8,logbsize=32k,sunit=256,swidth=256,prjquota
+2.7.1+cu128 12.8 0.10.0
