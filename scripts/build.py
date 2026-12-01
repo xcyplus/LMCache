@@ -1,6 +1,7 @@
 """Model and storage glue for independent document KV."""
 
 import io
+from functools import partial
 from hashlib import sha256
 from pickle import UnpicklingError
 from time import perf_counter
@@ -42,7 +43,7 @@ def encode_extents(kv, chunk_size):
     return encoded
 
 
-def build_version(store, target, doc, version, *, allow_prefix=True):
+def build_version(store, target, doc, version, *, allow_prefix=True, first_layer_done=None):
     start = perf_counter()
     plan = store.begin(doc, version, allow_prefix=allow_prefix)
     if plan is None:
@@ -63,7 +64,7 @@ def build_version(store, target, doc, version, *, allow_prefix=True):
             if not plan.extents:
                 raise
             store.fail(plan)
-            fallback = build_version(store, target, doc, version, allow_prefix=False)
+            fallback = build_version(store, target, doc, version, allow_prefix=False, first_layer_done=first_layer_done)
             fallback.update(prefix_fallback=True, build_ms=(perf_counter()-start)*1000)
             return fallback
         read_ms = (perf_counter()-read_start)*1000 if plan.extents else None
@@ -71,7 +72,8 @@ def build_version(store, target, doc, version, *, allow_prefix=True):
         gpu_ms = forward_ms = encode_ms = None
         payloads = []
         if suffix:
-            (kv, _), forward_ms, gpu_ms = timed(torch, prefill, target, suffix, prefix)
+            forward = partial(prefill, first_layer_done=first_layer_done)
+            (kv, _), forward_ms, gpu_ms = timed(torch, forward, target, suffix, prefix)
             encode_start = perf_counter()
             payloads = encode_extents(kv, store.chunk)
             encode_ms = (perf_counter()-encode_start)*1000

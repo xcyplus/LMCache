@@ -5,6 +5,7 @@ from collections import defaultdict
 import csv
 import json
 from pathlib import Path
+import re
 from statistics import median
 
 
@@ -27,6 +28,18 @@ def main(raw, run_id, output):
         if 'output_tokens' in row:
             row['output_tokens'] = json.dumps(row['output_tokens'])
         rows.append(row)
+    unit_cases = {
+        'test_branch_and_pins': 'T01_T02',
+        'test_partial_same_and_truncate': 'T04_T11',
+        'test_pending_and_recovery': 'T03_T05',
+        'test_process_exit_after_rename': 'T03',
+        'test_lru_respects_quota': 'T09',
+        'test_running_older_version_cannot_replace_latest': 'T08_T11',
+        'test_failed_write_releases': 'T11',
+    }
+    for test, result in re.findall(r'^(test_\w+) \(.+\) \.\.\. (.+)$',
+            (raw/f'{run_id}.unit.log').read_text(encoding='utf8'), flags=re.MULTILINE):
+        rows.append(dict(case_id=unit_cases[test], strategy='unit_test', test_name=test, status=result))
     fields = ('case_id strategy doc_id version_id repeat token_count prefix_tokens recompute_tokens '
               'ssd_read_bytes ssd_write_bytes physical_cache_bytes logical_cache_bytes build_ms gpu_ms '
               'ttft_ms engine_ttft_ms foreground_wait_ms cache_state status').split()
@@ -55,6 +68,11 @@ def main(raw, run_id, output):
     for row in rows:
         if row['case_id'] in ('T01_space','T07_wait','T05_pending','T06_first_hit','T10_static','T09_quota'):
             print(json.dumps(row, ensure_ascii=False))
+    for strategy in ('version_reuse', 'static_reuse'):
+        warm = [r for r in rows if r['case_id']=='T10_warm_online' and r.get('strategy')==strategy]
+        if warm:
+            print('warm', strategy, len(warm), 'median TTFT', round(median(r['ttft_ms'] for r in warm),2),
+                  'per-request TTFT', [round(r['ttft_ms'],2) for r in warm])
 
 
 if __name__ == '__main__':

@@ -79,9 +79,11 @@ def run(args, client, store, stream):
         nonlocal delay_once
         if delay_once:
             delay_once = False
-            entered.set()
-            if not release.wait(30):
-                raise TimeoutError('Foreground did not arrive')
+            def after_first_layer():
+                entered.set()
+                if not release.wait(30):
+                    raise TimeoutError('Foreground did not arrive')
+            return build_version(store, target, d, v, first_layer_done=after_first_layer)
         return build_version(store, target, d, v)
 
     gate = Refresh(store, refresh_build)
@@ -114,7 +116,9 @@ def run(args, client, store, stream):
 
         def foreground():
             with gate.foreground() as wait_ms:
-                admissions.append((wait_ms, store.state('hot','2'), store.state(doc_id,'3')))
+                state_at_admission = (store.state('hot','2'), store.state(doc_id,'3'))
+                out = generate(client, blender, scheduled, static, None, prompt, spans, versions=store)
+                admissions.append((wait_ms, state_at_admission, out))
 
         front = Thread(target=foreground)
         front.start()
@@ -122,8 +126,13 @@ def run(args, client, store, stream):
             assert gate.condition.wait_for(lambda: gate.waiting==1, 10)
         release.set()
         front.join(120)
-        assert admissions and admissions[0][1:] == ('PENDING','READY')
-        log('T07_wait', strategy='admission_gate', foreground_wait_ms=admissions[0][0], status='ok')
+        assert admissions
+        wait_ms, states, contending = admissions[0]
+        assert states == ('PENDING','READY') and contending['strategy']=='version_reuse'
+        assert contending['output_tokens']==pending['output_tokens']
+        contending['foreground_wait_ms'] = wait_ms
+        contending['ttft_ms'] += wait_ms
+        log('T07_wait', doc_id=doc_id, version_id='3', **contending)
         assert gate.wait_idle(120)
         assert [r['doc_id'] for r in gate.events if r['status']=='ok'] == [doc_id, 'hot', 'cold']
         assert store.latest('hot')=='2' and store.state('hot','1')=='PENDING'
@@ -155,7 +164,7 @@ def run(args, client, store, stream):
 
         online = generate(client, blender, scheduled, static, gate, prompt, spans, versions=store)
         assert online['strategy']=='version_reuse' and len(scheduled.work)==64
-        log('T06_first_hit', doc_id=doc_id, version_id='3', **online)
+        log('T06_post_refresh_hit', doc_id=doc_id, version_id='3', **online)
         # Seed static DocCache from independently prefilled KV of the same version.
         static.save(static.key(doc_id,newest),len(newest),full)
         baseline = generate(client, blender, scheduled, static, None, prompt, spans)
@@ -168,6 +177,16 @@ def run(args, client, store, stream):
                                   prompt, spans, versions=version_store)
                 assert result['output_tokens']==baseline['output_tokens'] and len(scheduled.work)==64
                 log('T10_warm_online', doc_id=doc_id, version_id='3', repeat=repeat, **result)
+        fresh = 'first-visit'
+        assert fresh not in gate.requests
+        gate.enqueue(fresh,'1',newest)
+        assert gate.wait_idle(120) and store.state(fresh,'1')=='READY'
+        log('T06_idle_refresh', strategy='hotness_refresh', **gate.events[-1])
+        first = generate(client, blender, scheduled, static, gate, prompt,
+                         [dict(spans[0], document_id=fresh, version_id='1')], versions=store)
+        assert first['strategy']=='version_reuse' and first['output_tokens']==baseline['output_tokens']
+        assert len(gate.requests[fresh])==1
+        log('T06_first_hit', doc_id=fresh, version_id='1', **first)
         mismatch = generate(client, blender, scheduled, static, gate,
                             case['prompt'][:start]+changed+suffix, spans, versions=store)
         assert mismatch['strategy']=='full_request'

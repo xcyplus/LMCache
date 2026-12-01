@@ -6,7 +6,7 @@ from lmcache.v1.compute.attention.metadata import LMCFlashAttnMetadata
 
 
 @torch.inference_mode()
-def prefill(model, suffix_ids, prefix=None, *, device='cuda'):
+def prefill(model, suffix_ids, prefix=None, *, device='cuda', first_layer_done=None):
     """Return new CPU KV and final-token logits; prefix is per-layer [2, P, H]."""
     if not suffix_ids:
         raise ValueError('An empty suffix is a metadata-only operation')
@@ -52,6 +52,8 @@ def prefill(model, suffix_ids, prefix=None, *, device='cuda'):
         hidden, residual = layer.post_attention_layernorm(hidden, residual)
         hidden = layer.mlp(hidden)
         output.append(kv.cpu())
+        if index == 0 and first_layer_done is not None:
+            first_layer_done()
     hidden, _ = native.model.norm(hidden[-1:].contiguous(), residual[-1:].contiguous())
     logits = native.compute_logits(hidden, None)
     return output, logits.float().cpu().flatten()
